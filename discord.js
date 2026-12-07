@@ -80,6 +80,39 @@ client.on(Events.MessageCreate, (message) => {
     message.reply('I am Syr, a Discord bot made by Adrian!');
   }
 
+  // !help command
+  if (command === '!help') {
+    const embed = new EmbedBuilder()
+      .setTitle('📖 Syr Commands')
+      .setColor(0x3498db)
+      .addFields(
+        {
+          name: 'General',
+          value: [
+            '`!ping` — Check if the bot is online.',
+            '`!hello` — The bot greets you.',
+            '`!info` — Shows info about the bot.',
+            '`!help` — Shows this list of commands.'
+          ].join('\n')
+        },
+        {
+          name: 'Ranking',
+          value: [
+            '`!ranks` — Shows the top 10 members by kills, highest first.'
+          ].join('\n')
+        },
+        {
+          name: 'Admin only',
+          value: [
+            '`!akill @user [amount]` — Adds kills to a member.',
+            '`!rkill @user [amount]` — Removes kills from a member.'
+          ].join('\n')
+        }
+      );
+
+    return message.reply({ embeds: [embed] });
+  }
+
   // !ranks command (everyone)
   if (command === '!ranks') {
     const guildRanks = getGuildRanks(message.guild.id);
