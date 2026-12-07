@@ -1,0 +1,12 @@
+{
+  "name": "syr-bot",
+  "version": "1.0.0",
+  "main": "discord.js",
+  "scripts": {
+    "start": "node discord.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.0.0",
+    "dotenv": "^16.0.0"
+  }
+}
