@@ -6,6 +6,7 @@
     "start": "node discord.js"
   },
   "dependencies": {
+    "@napi-rs/canvas": "^1.2.1",
     "discord.js": "^14.0.0",
     "dotenv": "^16.0.0"
   }
