@@ -1,6 +1,7 @@
 require('dotenv').config();
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const {
   Client,
   Events,
@@ -849,22 +850,81 @@ function cashSend(guildId, from, to, amount) {
   return { content: `✅ ${from} sent ${fmtCash(amount)} to ${to}.\nYour balance: ${fmtCash(sender.cash)}` };
 }
 
-function cashCoinflip(guildId, user, amount) {
+// ---------- Coinflip (!gc cf / /gcash coinflip) ----------
+// Fair 50/50: crypto.randomInt(2) picks heads or tails. Pick a side (default heads).
+// Win = you get 2x your bet back. Lose = the bet is gone.
+const cfActive = new Set(); // "guildId:userId" of players with a flip in progress
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const cfFlip = () => (crypto.randomInt(2) === 0 ? 'heads' : 'tails');
+const cfLabel = (side) => (side === 'heads' ? 'Heads' : 'Tails');
+
+// Takes the bet. Returns { error } or { game }.
+function cashCoinflipStart(guildId, user, amount, side) {
   if (!validAmount(amount)) return { error: '❌ The bet must be a whole number above 0.' };
+  const key = bjKey(guildId, user.id);
+  if (cfActive.has(key)) return { error: '❌ Your coinflip is still landing. Wait a moment.' };
 
   const balance = getCash(guildId, user.id);
   if (balance < amount) return { error: `❌ You only have ${fmtCash(balance)}.` };
 
   const acc = getAccount(guildId, user.id);
-  const won = Math.random() < 0.5;
-  acc.cash += won ? amount : -amount;
+  acc.cash -= amount;
   saveCash();
+  cfActive.add(key);
+  return { game: { guildId, user, bet: amount, side } };
+}
 
-  return {
-    content: won
-      ? `🪙 **You won!** You bet ${fmtCash(amount)} and got ${fmtCash(amount * 2)} back.\nBalance: ${fmtCash(acc.cash)}`
-      : `🪙 **You lost.** You lost your ${fmtCash(amount)} bet.\nBalance: ${fmtCash(acc.cash)}`
-  };
+function cfEmbed(game, shown, landed = null) {
+  const bet = fmtCash(game.bet);
+  const embed = new EmbedBuilder().setTitle(`${CASH_ICON} Coinflip`).setColor(CASH_COLOR).setFooter({ text: '50/50' });
+
+  if (!landed) {
+    return embed.setDescription(
+      `🪙 Flipping... **${shown.toUpperCase()}**\nYou bet ${bet} on **${cfLabel(game.side)}**.`
+    );
+  }
+
+  const won = landed === game.side;
+  const balance = fmtCash(getCash(game.guildId, game.user.id));
+  return embed.setColor(won ? 0x2ecc71 : 0xe74c3c).setDescription(
+    `🪙 It landed on **${cfLabel(landed).toUpperCase()}**!\n` +
+      (won
+        ? `🎉 **You won!** You bet ${bet} on ${cfLabel(game.side)} and got ${fmtCash(game.bet * 2)} back.`
+        : `😢 **You lost.** You bet ${bet} on ${cfLabel(game.side)} and lost it.`) +
+      `\nBalance: ${balance}`
+  );
+}
+
+// send(payload) must post the message and resolve to it (works for ! and / commands).
+async function playCoinflip(send, game) {
+  const key = bjKey(game.guildId, game.user.id);
+  const landed = cfFlip();
+
+  let msg;
+  try {
+    msg = await send({ embeds: [cfEmbed(game, 'heads')] });
+  } catch (err) {
+    console.error('❌ Coinflip message failed:', err);
+    getAccount(game.guildId, game.user.id).cash += game.bet; // give the bet back
+    saveCash();
+    cfActive.delete(key);
+    return;
+  }
+
+  // Pay out now (the result is already decided), then animate
+  if (landed === game.side) {
+    getAccount(game.guildId, game.user.id).cash += game.bet * 2;
+    saveCash();
+  }
+
+  const frames = ['heads', 'tails', 'heads', 'tails', 'heads', 'tails', 'heads'];
+  for (const frame of frames) {
+    await sleep(400);
+    await msg.edit({ embeds: [cfEmbed(game, frame)] }).catch(() => {});
+  }
+  await sleep(500);
+  await msg.edit({ embeds: [cfEmbed(game, null, landed)] }).catch((err) => console.error('❌ Coinflip result failed:', err));
+  cfActive.delete(key);
 }
 
 function cashLeaderboard(guildId) {
@@ -1116,7 +1176,7 @@ const GCASH_USAGE = [
   '`!gc daily` — claim 500 Ghost cash (resets 00:00 GMT+8)',
   '`!gc send @user [amount]` — give cash to another member',
   '`!gc lb` — leaderboard',
-  '`!gc coinflip [amount]` — win and get 2x your bet',
+  '`!gc cf [amount] [heads/tails]` — 50/50 coinflip, win and get 2x your bet',
   '`!gc blackjack [amount]` (or `!gc bj`) — win and get 2.5x your bet'
 ].join('\n');
 
@@ -1170,7 +1230,7 @@ const HELP_PAGES = [
       '`!gc daily` — Claim **500** Ghost cash. Resets every 00:00 GMT+8.',
       '`!gc send @user amount` — Give Ghost cash to another member.',
       '`!gc lb` — Shows the Ghost cash leaderboard (also `!gcash leaderboard`).',
-      '`!gc coinflip amount` — Win and you get **2x** your bet, lose and it is gone.',
+      '`!gc cf amount [heads/tails]` (or `!gc coinflip`) — 50/50 coinflip with an animation. Pick a side (default heads). Win and you get **2x** your bet, lose and it is gone.',
       '`!gc blackjack amount` (or `!gc bj amount`) — Beat the dealer with the Hit / Stand buttons. Win and you get **2.5x** your bet, lose and it is gone. A tie returns your bet.',
       'All of these also work as `/gcash balance`, `daily`, `send`, `leaderboard`, `coinflip` and `blackjack`.'
     ]
@@ -1270,6 +1330,12 @@ const slashCommands = [
         .setDescription('Bet Ghost cash: win and you get 2x your bet')
         .addIntegerOption((o) =>
           o.setName('amount').setDescription('How much to bet').setMinValue(1).setRequired(true)
+        )
+        .addStringOption((o) =>
+          o
+            .setName('side')
+            .setDescription('Heads or tails (default heads)')
+            .addChoices({ name: 'Heads', value: 'heads' }, { name: 'Tails', value: 'tails' })
         )
     )
     .addSubcommand((s) =>
@@ -1432,6 +1498,20 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const gid = interaction.guildId;
         let result;
 
+        if (sub === 'coinflip') {
+          const start = cashCoinflipStart(
+            gid,
+            interaction.user,
+            interaction.options.getInteger('amount', true),
+            interaction.options.getString('side') ?? 'heads'
+          );
+          if (start.error) return interaction.reply(hidden(start.error));
+          return playCoinflip(async (payload) => {
+            await interaction.reply(payload);
+            return interaction.fetchReply();
+          }, start.game);
+        }
+
         if (sub === 'blackjack') {
           const start = cashBlackjackStart(gid, interaction.user, interaction.options.getInteger('amount', true));
           if (start.error) return interaction.reply(hidden(start.error));
@@ -1454,8 +1534,6 @@ client.on(Events.InteractionCreate, async (interaction) => {
           );
         } else if (sub === 'leaderboard') {
           result = cashLeaderboard(gid);
-        } else if (sub === 'coinflip') {
-          result = cashCoinflip(gid, interaction.user, interaction.options.getInteger('amount', true));
         }
 
         if (!result) return;
@@ -1583,7 +1661,7 @@ client.on(Events.MessageCreate, async (message) => {
   //   !gcash [@user]            balance
   //   !gc send @user [amount]   give cash
   //   !gc lb | leaderboard      leaderboard
-  //   !gc coinflip [amount]     50/50, win = 2x bet
+  //   !gc cf [amount] [heads/tails]  50/50 with animation, win = 2x bet
   //   !gc blackjack|bj [amount] Hit / Stand buttons, win = 2.5x bet
   //   !gc daily                 claim 500, resets 00:00 GMT+8
   if (command === '!gcash' || command === '!gc') {
@@ -1593,6 +1671,8 @@ client.on(Events.MessageCreate, async (message) => {
     const amountArg = args.slice(1).find((a) => /^\d+$/.test(a));
     const amount = amountArg ? Number(amountArg) : NaN;
     const mentioned = message.mentions.users.first();
+    const sideArg = args.slice(1).find((a) => /^(h|t|heads|tails)$/i.test(a));
+    const side = sideArg && /^(h|heads)$/i.test(sideArg) ? 'heads' : sideArg ? 'tails' : 'heads';
     let result;
 
     if (sub === 'send') {
@@ -1601,8 +1681,10 @@ client.on(Events.MessageCreate, async (message) => {
     } else if (sub === 'lb' || sub === 'leaderboard') {
       result = cashLeaderboard(gid);
     } else if (sub === 'coinflip' || sub === 'cf') {
-      if (isNaN(amount)) return message.reply('Usage: `!gc coinflip [amount]`');
-      result = cashCoinflip(gid, message.author, amount);
+      if (isNaN(amount)) return message.reply('Usage: `!gc cf [amount] [heads/tails]`');
+      const start = cashCoinflipStart(gid, message.author, amount, side);
+      if (start.error) return message.reply(start.error);
+      return playCoinflip((payload) => message.reply(payload), start.game);
     } else if (sub === 'blackjack' || sub === 'bj') {
       if (isNaN(amount)) return message.reply('Usage: `!gc blackjack [amount]`');
       const start = cashBlackjackStart(gid, message.author, amount);
