@@ -755,6 +755,150 @@ async function checkScrimReminders() {
   if (changed) saveScrims();
 }
 
+// ---------- Ghost Cash economy (saved to cash.json) ----------
+// Structure: { [guildId]: { [userId]: { cash, lastDaily } } }
+// lastDaily = the GMT+8 day number of the last !gc daily claim, so it resets every 00:00 GMT+8.
+const CASH_FILE = path.join(__dirname, 'cash.json');
+const CASH_ICON = '👻';
+const CASH_COLOR = 0x9b59b6;
+const DAILY_AMOUNT = 500;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const GMT8_MS = 8 * 60 * 60 * 1000;
+
+function loadCash() {
+  try {
+    return JSON.parse(fs.readFileSync(CASH_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function saveCash() {
+  fs.writeFileSync(CASH_FILE, JSON.stringify(cashData, null, 2));
+}
+
+const cashData = loadCash();
+
+const fmtCash = (n) => `**${n.toLocaleString('en-US')}** Ghost cash`;
+const validAmount = (n) => Number.isSafeInteger(n) && n > 0;
+
+// Read-only: does not create an account
+function getCash(guildId, userId) {
+  return cashData[guildId]?.[userId]?.cash ?? 0;
+}
+
+function getAccount(guildId, userId) {
+  if (!cashData[guildId]) cashData[guildId] = {};
+  if (!cashData[guildId][userId]) cashData[guildId][userId] = { cash: 0, lastDaily: null };
+  return cashData[guildId][userId];
+}
+
+// Day number in GMT+8 (changes at 00:00 GMT+8)
+const gmt8Day = (ms = Date.now()) => Math.floor((ms + GMT8_MS) / DAY_MS);
+// Unix timestamp (seconds) of the next 00:00 GMT+8
+const nextDailyResetTs = () => Math.floor(((gmt8Day() + 1) * DAY_MS - GMT8_MS) / 1000);
+
+// All cash functions return { error } or a message payload ({ content } / { embeds }),
+// so they work for both the ! commands and the slash commands.
+function cashBalance(guildId, user) {
+  if (user.bot) return { error: '❌ Bots do not have a Ghost cash account.' };
+  return {
+    embeds: [
+      new EmbedBuilder()
+        .setTitle(`${CASH_ICON} Ghost Cash`)
+        .setColor(CASH_COLOR)
+        .setDescription(`${user} has ${fmtCash(getCash(guildId, user.id))}.`)
+        .setThumbnail(user.displayAvatarURL({ size: 128 }))
+    ]
+  };
+}
+
+function cashDaily(guildId, user) {
+  const acc = getAccount(guildId, user.id);
+  const today = gmt8Day();
+  if (acc.lastDaily === today) {
+    return {
+      error: `⏳ You already claimed your daily. It resets <t:${nextDailyResetTs()}:R> (00:00 GMT+8).`
+    };
+  }
+  acc.lastDaily = today;
+  acc.cash += DAILY_AMOUNT;
+  saveCash();
+  return {
+    content: `✅ ${user} claimed their daily ${fmtCash(DAILY_AMOUNT)}!\nBalance: ${fmtCash(acc.cash)}`
+  };
+}
+
+function cashSend(guildId, from, to, amount) {
+  if (to.bot) return { error: '❌ You cannot send Ghost cash to a bot.' };
+  if (to.id === from.id) return { error: '❌ You cannot send Ghost cash to yourself.' };
+  if (!validAmount(amount)) return { error: '❌ The amount must be a whole number above 0.' };
+
+  const balance = getCash(guildId, from.id);
+  if (balance < amount) return { error: `❌ You only have ${fmtCash(balance)}.` };
+
+  const sender = getAccount(guildId, from.id);
+  const receiver = getAccount(guildId, to.id);
+  sender.cash -= amount;
+  receiver.cash += amount;
+  saveCash();
+  return { content: `✅ ${from} sent ${fmtCash(amount)} to ${to}.\nYour balance: ${fmtCash(sender.cash)}` };
+}
+
+function cashCoinflip(guildId, user, amount) {
+  if (!validAmount(amount)) return { error: '❌ The bet must be a whole number above 0.' };
+
+  const balance = getCash(guildId, user.id);
+  if (balance < amount) return { error: `❌ You only have ${fmtCash(balance)}.` };
+
+  const acc = getAccount(guildId, user.id);
+  const won = Math.random() < 0.5;
+  acc.cash += won ? amount : -amount;
+  saveCash();
+
+  return {
+    content: won
+      ? `🪙 **You won!** You bet ${fmtCash(amount)} and got ${fmtCash(amount * 2)} back.\nBalance: ${fmtCash(acc.cash)}`
+      : `🪙 **You lost.** You lost your ${fmtCash(amount)} bet.\nBalance: ${fmtCash(acc.cash)}`
+  };
+}
+
+function cashLeaderboard(guildId) {
+  const sorted = Object.entries(cashData[guildId] ?? {})
+    .filter(([, acc]) => acc.cash > 0)
+    .sort((a, b) => b[1].cash - a[1].cash)
+    .slice(0, 10);
+
+  if (sorted.length === 0) {
+    return { content: 'No one has any Ghost cash yet. Use `!gc daily` to claim some!' };
+  }
+
+  const medals = ['🥇', '🥈', '🥉'];
+  const lines = sorted.map(([userId, acc], i) => {
+    const place = medals[i] || `**${i + 1}.**`;
+    return `${place} <@${userId}> — ${fmtCash(acc.cash)}`;
+  });
+
+  return {
+    embeds: [
+      new EmbedBuilder()
+        .setTitle(`${CASH_ICON} Ghost Cash Leaderboard`)
+        .setDescription(lines.join('\n'))
+        .setColor(CASH_COLOR)
+        .setFooter({ text: 'Top 10 by Ghost cash' })
+    ]
+  };
+}
+
+const GCASH_USAGE = [
+  '**Ghost Cash commands:**',
+  '`!gcash` — your balance (`!gcash @user` for someone else)',
+  '`!gc daily` — claim 500 Ghost cash (resets 00:00 GMT+8)',
+  '`!gc send @user [amount]` — give cash to another member',
+  '`!gc lb` — leaderboard',
+  '`!gc coinflip [amount]` — win and get 2x your bet'
+].join('\n');
+
 // ---------- Links (!link / /link) ----------
 // Edit the fields below to change what the command shows.
 function buildLinkEmbed() {
@@ -798,6 +942,17 @@ function buildHelpEmbed() {
         ].join('\n')
       },
       {
+        name: 'Ghost Cash 👻',
+        value: [
+          '`!gcash` — Shows your Ghost cash balance (`!gcash @user` for someone else).',
+          '`!gc daily` — Claim **500** Ghost cash. Resets every 00:00 GMT+8.',
+          '`!gc send @user amount` — Give Ghost cash to another member.',
+          '`!gc lb` — Shows the Ghost cash leaderboard (also `!gcash leaderboard`).',
+          '`!gc coinflip amount` — Win and you get **2x** your bet, lose and it is gone.',
+          'All of these also work as `/gcash balance`, `send`, `leaderboard`, `coinflip` and `daily`.'
+        ].join('\n')
+      },
+      {
         name: 'Admin only',
         value: [
           '`/akill user amount` — Adds kills to a member.',
@@ -817,6 +972,34 @@ const slashCommands = [
   new SlashCommandBuilder().setName('info').setDescription('Shows info about the bot'),
   new SlashCommandBuilder().setName('help').setDescription('Shows all commands and how they work'),
   new SlashCommandBuilder().setName('link').setDescription('Show all the links and private servers'),
+  new SlashCommandBuilder()
+    .setName('gcash')
+    .setDescription('Ghost cash: balance, daily, send, leaderboard and coinflip')
+    .addSubcommand((s) =>
+      s
+        .setName('balance')
+        .setDescription('Show your Ghost cash balance')
+        .addUserOption((o) => o.setName('user').setDescription('Check another member instead'))
+    )
+    .addSubcommand((s) => s.setName('daily').setDescription('Claim your daily 500 Ghost cash (resets 00:00 GMT+8)'))
+    .addSubcommand((s) =>
+      s
+        .setName('send')
+        .setDescription('Give Ghost cash to another member')
+        .addUserOption((o) => o.setName('user').setDescription('Who gets the cash').setRequired(true))
+        .addIntegerOption((o) =>
+          o.setName('amount').setDescription('How much to send').setMinValue(1).setRequired(true)
+        )
+    )
+    .addSubcommand((s) => s.setName('leaderboard').setDescription('Show the Ghost cash leaderboard'))
+    .addSubcommand((s) =>
+      s
+        .setName('coinflip')
+        .setDescription('Bet Ghost cash: win and you get 2x your bet')
+        .addIntegerOption((o) =>
+          o.setName('amount').setDescription('How much to bet').setMinValue(1).setRequired(true)
+        )
+    ),
   new SlashCommandBuilder()
     .setName('ranks')
     .setDescription('Shows the top 10 members by kills, or one member\'s rank card')
@@ -961,6 +1144,33 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return interaction.reply({ embeds: [embed] });
       }
 
+      case 'gcash': {
+        const sub = interaction.options.getSubcommand();
+        const gid = interaction.guildId;
+        let result;
+
+        if (sub === 'balance') {
+          result = cashBalance(gid, interaction.options.getUser('user') ?? interaction.user);
+        } else if (sub === 'daily') {
+          result = cashDaily(gid, interaction.user);
+        } else if (sub === 'send') {
+          result = cashSend(
+            gid,
+            interaction.user,
+            interaction.options.getUser('user', true),
+            interaction.options.getInteger('amount', true)
+          );
+        } else if (sub === 'leaderboard') {
+          result = cashLeaderboard(gid);
+        } else if (sub === 'coinflip') {
+          result = cashCoinflip(gid, interaction.user, interaction.options.getInteger('amount', true));
+        }
+
+        if (!result) return;
+        if (result.error) return interaction.reply(hidden(result.error));
+        return interaction.reply(result);
+      }
+
       case 'akill':
       case 'rkill': {
         if (!isAdmin(interaction.member)) {
@@ -1075,6 +1285,41 @@ client.on(Events.MessageCreate, async (message) => {
   // !help command
   if (command === '!help') {
     return message.reply({ embeds: [buildHelpEmbed()] });
+  }
+
+  // !gcash / !gc  (Ghost cash)
+  //   !gcash [@user]            balance
+  //   !gc send @user [amount]   give cash
+  //   !gc lb | leaderboard      leaderboard
+  //   !gc coinflip [amount]     50/50, win = 2x bet
+  //   !gc daily                 claim 500, resets 00:00 GMT+8
+  if (command === '!gcash' || command === '!gc') {
+    const args = message.content.trim().split(/\s+/).slice(1);
+    const sub = args[0]?.toLowerCase();
+    const gid = message.guild.id;
+    const amountArg = args.slice(1).find((a) => /^\d+$/.test(a));
+    const amount = amountArg ? Number(amountArg) : NaN;
+    const mentioned = message.mentions.users.first();
+    let result;
+
+    if (sub === 'send') {
+      if (!mentioned || isNaN(amount)) return message.reply('Usage: `!gc send @user [amount]`');
+      result = cashSend(gid, message.author, mentioned, amount);
+    } else if (sub === 'lb' || sub === 'leaderboard') {
+      result = cashLeaderboard(gid);
+    } else if (sub === 'coinflip' || sub === 'cf') {
+      if (isNaN(amount)) return message.reply('Usage: `!gc coinflip [amount]`');
+      result = cashCoinflip(gid, message.author, amount);
+    } else if (sub === 'daily') {
+      result = cashDaily(gid, message.author);
+    } else if (!sub || mentioned) {
+      result = cashBalance(gid, mentioned ?? message.author);
+    } else {
+      return message.reply(GCASH_USAGE);
+    }
+
+    if (result.error) return message.reply(result.error);
+    return message.reply(result);
   }
 
   // !ranks command (everyone)
