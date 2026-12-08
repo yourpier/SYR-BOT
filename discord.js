@@ -8,14 +8,23 @@ const {
   PermissionsBitField,
   EmbedBuilder,
   SlashCommandBuilder,
-  MessageFlags
+  MessageFlags,
+  AttachmentBuilder,
+  ChannelType
 } = require('discord.js');
+const { createCanvas, loadImage } = require('@napi-rs/canvas'); // npm install @napi-rs/canvas
 
 // Optional .env settings:
 //   DISCORD_TOKEN   = your bot token
 //   GUILD_ID        = your server ID (slash commands appear instantly; if empty they are registered globally)
 //   HATO_ROLE_ID    = ID of the role pinged 1 hour before a scrim (otherwise a role named "hato" is used)
 //   SCRIM_ROLE_IDS  = comma-separated role IDs allowed to use setscrim / cancelscrim (admins always can)
+//
+// Optional: put an image named rank-background.png (or .jpg) next to this file to use it as the
+// background of the !ranks @user card. Without it, a built-in gradient background is used.
+//
+// The honeypot (!sethp) needs these bot permissions: View Channels, Read Message History,
+// Manage Messages and Kick Members. The bot's role must also be ABOVE the members it should kick.
 
 const client = new Client({
   intents: [
@@ -90,6 +99,158 @@ function buildRanksEmbed(guildId) {
     .setFooter({ text: 'Top 10 by kills' });
 }
 
+// ---------- Rank card (image for !ranks @user) ----------
+const RANK_BG_FILES = ['rank-background.png', 'rank-background.jpg', 'rank-background.jpeg'].map((f) =>
+  path.join(__dirname, f)
+);
+
+// Returns { rank, kills, total }. rank is null when the user has no kills yet.
+function getUserRank(guildId, userId) {
+  const sorted = Object.entries(getGuildRanks(guildId)).sort((a, b) => b[1] - a[1]);
+  const index = sorted.findIndex(([id]) => id === userId);
+  return {
+    rank: index === -1 ? null : index + 1,
+    kills: index === -1 ? 0 : sorted[index][1],
+    total: sorted.length
+  };
+}
+
+async function loadAvatar(user) {
+  try {
+    const url = user.displayAvatarURL({ extension: 'png', size: 256, forceStatic: true });
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return await loadImage(Buffer.from(await res.arrayBuffer()));
+  } catch (err) {
+    console.error('❌ Could not load avatar:', err);
+    return null;
+  }
+}
+
+async function drawRankBackground(ctx, W, H) {
+  const file = RANK_BG_FILES.find((f) => fs.existsSync(f));
+  if (file) {
+    try {
+      const img = await loadImage(file);
+      const scale = Math.max(W / img.width, H / img.height); // "cover" the whole card
+      const w = img.width * scale;
+      const h = img.height * scale;
+      ctx.drawImage(img, (W - w) / 2, (H - h) / 2, w, h);
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+      ctx.fillRect(0, 0, W, H);
+      return;
+    } catch (err) {
+      console.error('❌ Could not load custom rank background, using the default one:', err);
+    }
+  }
+
+  // Default background: gradient + soft glows
+  const grad = ctx.createLinearGradient(0, 0, W, H);
+  grad.addColorStop(0, '#141e30');
+  grad.addColorStop(0.55, '#243b55');
+  grad.addColorStop(1, '#3a1c71');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  const glows = [
+    [120, 40, 170, 'rgba(241, 196, 15, 0.18)'],
+    [690, 260, 210, 'rgba(155, 89, 182, 0.25)'],
+    [430, 150, 120, 'rgba(52, 152, 219, 0.12)']
+  ];
+  for (const [x, y, r, color] of glows) {
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+  }
+}
+
+function fitText(ctx, text, maxWidth) {
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  let t = text;
+  while (t.length > 1 && ctx.measureText(`${t}…`).width > maxWidth) t = t.slice(0, -1);
+  return `${t}…`;
+}
+
+// Builds the card image: background + profile picture + name + rank number + kills
+async function buildRankCard(guildId, user, displayName) {
+  const { rank, kills, total } = getUserRank(guildId, user.id);
+
+  const W = 800;
+  const H = 280;
+  const canvas = createCanvas(W, H);
+  const ctx = canvas.getContext('2d');
+
+  await drawRankBackground(ctx, W, H);
+
+  // Dark panel so the text is readable on any background
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.50)';
+  ctx.beginPath();
+  ctx.roundRect(24, 24, W - 48, H - 48, 24);
+  ctx.fill();
+
+  const accent = rank === 1 ? '#f1c40f' : rank === 2 ? '#c0c8d0' : rank === 3 ? '#cd7f32' : '#ffffff';
+
+  // Profile picture (circle with a coloured ring)
+  const size = 170;
+  const ax = 60;
+  const ay = (H - size) / 2;
+  const cx = ax + size / 2;
+  const cy = ay + size / 2;
+
+  const avatar = await loadAvatar(user);
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, size / 2, 0, Math.PI * 2);
+  ctx.closePath();
+  ctx.clip();
+  if (avatar) {
+    ctx.drawImage(avatar, ax, ay, size, size);
+  } else {
+    ctx.fillStyle = '#5865f2';
+    ctx.fillRect(ax, ay, size, size);
+  }
+  ctx.restore();
+
+  ctx.beginPath();
+  ctx.arc(cx, cy, size / 2 + 3, 0, Math.PI * 2);
+  ctx.lineWidth = 6;
+  ctx.strokeStyle = accent;
+  ctx.stroke();
+
+  // Name
+  const textX = 275;
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = '#ffffff';
+  ctx.font = 'bold 38px sans-serif';
+  ctx.fillText(fitText(ctx, displayName, W - textX - 50), textX, 98);
+
+  // Divider
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.25)';
+  ctx.fillRect(textX, 116, W - textX - 50, 2);
+
+  // Rank + kills
+  const colRank = textX;
+  const colKills = textX + 215;
+
+  ctx.fillStyle = '#b0b8c4';
+  ctx.font = 'bold 20px sans-serif';
+  ctx.fillText('RANK', colRank, 152);
+  ctx.fillText('KILLS', colKills, 152);
+
+  ctx.font = 'bold 62px sans-serif';
+  ctx.fillStyle = accent;
+  ctx.fillText(rank ? `#${rank}` : 'N/A', colRank, 218);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(String(kills), colKills, 218);
+
+  ctx.fillStyle = '#8f98a5';
+  ctx.font = '18px sans-serif';
+  ctx.fillText(rank ? `out of ${total} ranked members` : 'Not ranked yet', colRank, 244);
+
+  return new AttachmentBuilder(canvas.toBuffer('image/png'), { name: 'rank.png' });
+}
+
 // ---------- Scrim storage (saved to scrims.json) ----------
 const SCRIMS_FILE = path.join(__dirname, 'scrims.json');
 
@@ -126,6 +287,146 @@ const SCRIM_ROLE_IDS = (process.env.SCRIM_ROLE_IDS || '')
 function canManageScrims(member) {
   if (isAdmin(member)) return true;
   return member?.roles?.cache?.some((r) => SCRIM_ROLE_IDS.includes(r.id)) ?? false;
+}
+
+// ---------- Honeypot (saved to honeypot.json) ----------
+// Anyone who sends a message in the honeypot channel is DMed, kicked, and has their last 10 minutes
+// of messages deleted from the whole server. Admins are never affected.
+const HONEYPOT_FILE = path.join(__dirname, 'honeypot.json');
+const HONEYPOT_WINDOW_MS = 10 * 60 * 1000; // delete messages sent in the last 10 minutes
+const HONEYPOT_DM = 'You got kicked by a honey pot, appeal on staff if you recover your account.';
+const HONEYPOT_WARNING =
+  '🍯 **Honeypot channel — do NOT type here.**\n' +
+  'Anyone who sends a message in this channel is kicked automatically and their recent messages are deleted.';
+
+function loadHoneypots() {
+  try {
+    return JSON.parse(fs.readFileSync(HONEYPOT_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function saveHoneypots() {
+  fs.writeFileSync(HONEYPOT_FILE, JSON.stringify(honeypots, null, 2));
+}
+
+// Structure: { [guildId]: channelId }
+const honeypots = loadHoneypots();
+
+// Shared by !sethp and /sethp. Returns the reply text.
+async function setupHoneypot(guild, channel) {
+  if (!channel || ![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(channel.type)) {
+    return '❌ The honeypot must be a normal text channel.';
+  }
+
+  const me = guild.members.me ?? (await guild.members.fetchMe());
+  const missing = [];
+  if (!me.permissions.has(PermissionsBitField.Flags.KickMembers)) missing.push('Kick Members');
+  if (!me.permissions.has(PermissionsBitField.Flags.ManageMessages)) missing.push('Manage Messages');
+  if (missing.length) {
+    return `❌ I am missing these permissions: **${missing.join(', ')}**. Give them to my role and try again.`;
+  }
+
+  honeypots[guild.id] = channel.id;
+  saveHoneypots();
+
+  // Post a warning so real members do not fall in by accident
+  channel.send(HONEYPOT_WARNING).catch(() => {});
+
+  return `✅ Honeypot set to ${channel}. Anyone who chats there will be kicked, DMed, and have their last 10 minutes of messages deleted.`;
+}
+
+function disableHoneypot(guildId) {
+  if (!honeypots[guildId]) return '❌ There is no honeypot set up in this server.';
+  delete honeypots[guildId];
+  saveHoneypots();
+  return '✅ Honeypot disabled.';
+}
+
+// Deletes everything `userId` sent in the last `windowMs` across every channel/thread the bot can manage
+async function deleteRecentMessages(guild, userId, windowMs) {
+  const cutoff = Date.now() - windowMs;
+  const me = guild.members.me ?? (await guild.members.fetchMe());
+
+  const channels = [...(await guild.channels.fetch()).values()];
+  try {
+    const active = await guild.channels.fetchActiveThreads();
+    channels.push(...active.threads.values());
+  } catch {
+    // threads are optional
+  }
+
+  const needed = [
+    PermissionsBitField.Flags.ViewChannel,
+    PermissionsBitField.Flags.ReadMessageHistory,
+    PermissionsBitField.Flags.ManageMessages
+  ];
+
+  let deleted = 0;
+  for (const channel of channels) {
+    if (!channel?.isTextBased?.()) continue;
+    if (!channel.permissionsFor(me)?.has(needed)) continue;
+
+    try {
+      const mine = [];
+      let before;
+      for (let page = 0; page < 5; page++) {
+        // newest first
+        const batch = await channel.messages.fetch({ limit: 100, ...(before && { before }) });
+        if (batch.size === 0) break;
+        for (const m of batch.values()) {
+          if (m.author.id === userId && m.createdTimestamp >= cutoff) mine.push(m);
+        }
+        const oldest = batch.last();
+        if (batch.size < 100 || oldest.createdTimestamp < cutoff) break; // reached the start or the 10-minute limit
+        before = oldest.id;
+      }
+
+      if (mine.length === 1) {
+        await mine[0].delete();
+        deleted += 1;
+      } else if (mine.length > 1) {
+        const result = await channel.bulkDelete(mine, true);
+        deleted += result.size;
+      }
+    } catch (err) {
+      console.error(`❌ Honeypot cleanup failed in #${channel.name}:`, err.message);
+    }
+  }
+  return deleted;
+}
+
+// Returns true if the message was in the honeypot channel (so other commands should be skipped)
+async function handleHoneypot(message) {
+  const guild = message.guild;
+  if (!honeypots[guild.id] || message.channelId !== honeypots[guild.id]) return false;
+
+  try {
+    const member = message.member ?? (await guild.members.fetch(message.author.id).catch(() => null));
+
+    // Never touch admins (so they can manage the bot from the channel)
+    if (member && isAdmin(member)) return false;
+
+    await message.delete().catch(() => {});
+
+    if (!member) return true; // already left the server
+
+    if (!member.kickable) {
+      console.warn(`⚠️ Honeypot: cannot kick ${message.author.tag}. Move my role above theirs.`);
+      return true;
+    }
+
+    // DM first: after the kick the bot may no longer share a server with them
+    await message.author.send(HONEYPOT_DM).catch(() => {});
+    await member.kick('Honeypot: sent a message in the honeypot channel');
+
+    const deleted = await deleteRecentMessages(guild, message.author.id, HONEYPOT_WINDOW_MS);
+    console.log(`🍯 Honeypot kicked ${message.author.tag} in ${guild.name} and deleted ${deleted} recent message(s).`);
+  } catch (err) {
+    console.error('❌ Honeypot error:', err);
+  }
+  return true;
 }
 
 // ---------- Parsing helpers ----------
@@ -458,7 +759,10 @@ function buildHelpEmbed() {
       },
       {
         name: 'Ranking',
-        value: '`/ranks` — Shows the top 10 members by kills, highest first.'
+        value: [
+          '`/ranks` — Shows the top 10 members by kills, highest first.',
+          '`/ranks user` — Shows a rank card with that member\'s profile picture, kills and rank number. Prefix version: `!ranks @user`'
+        ].join('\n')
       },
       {
         name: 'Admin only',
@@ -466,7 +770,8 @@ function buildHelpEmbed() {
           '`/akill user amount` — Adds kills to a member.',
           '`/rkill user amount` — Removes kills from a member.',
           '`/setscrim` — Posts a scrim announcement (GMT+8, live countdown, scrim ID) and pings the hato role 1 hour before. Prefix version: `!setscrim [clan] [clan] [formats] [banned styles] [rules] [private server] [time]`',
-          '`/cancelscrim` — Removes a scrim announcement by its scrim ID.'
+          '`/cancelscrim` — Removes a scrim announcement by its scrim ID.',
+          '`/sethp` — Sets up a honeypot channel: anyone who chats there is DMed, kicked, and has their last 10 minutes of messages deleted. Use `!sethp` in the channel (or `!sethp #channel`), and `!sethp off` to disable it.'
         ].join('\n')
       }
     );
@@ -478,7 +783,10 @@ const slashCommands = [
   new SlashCommandBuilder().setName('hello').setDescription('The bot greets you'),
   new SlashCommandBuilder().setName('info').setDescription('Shows info about the bot'),
   new SlashCommandBuilder().setName('help').setDescription('Shows all commands and how they work'),
-  new SlashCommandBuilder().setName('ranks').setDescription('Shows the top 10 members by kills'),
+  new SlashCommandBuilder()
+    .setName('ranks')
+    .setDescription('Shows the top 10 members by kills, or one member\'s rank card')
+    .addUserOption((o) => o.setName('user').setDescription('Show this member\'s rank card instead')),
   new SlashCommandBuilder()
     .setName('akill')
     .setDescription('Add kills to a member on the ranking (admin only)')
@@ -526,7 +834,18 @@ const slashCommands = [
         .setMinValue(1)
         .setRequired(true)
         .setAutocomplete(true)
+    ),
+  new SlashCommandBuilder()
+    .setName('sethp')
+    .setDescription('Set up a honeypot channel that kicks anyone who chats in it (admin only)')
+    .addChannelOption((o) =>
+      o
+        .setName('channel')
+        .setDescription('The honeypot channel (defaults to this channel)')
+        .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
     )
+    .addBooleanOption((o) => o.setName('disable').setDescription('Turn the honeypot off'))
+    .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator)
 ].map((c) => c.toJSON());
 
 async function registerSlashCommands() {
@@ -591,6 +910,15 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return interaction.reply({ embeds: [buildHelpEmbed()] });
 
       case 'ranks': {
+        const target = interaction.options.getUser('user');
+        if (target) {
+          if (target.bot) return interaction.reply(hidden('❌ Bots are not on the ranking.'));
+          await interaction.deferReply();
+          const member = interaction.options.getMember('user');
+          const card = await buildRankCard(interaction.guildId, target, member?.displayName ?? target.username);
+          return interaction.editReply({ files: [card] });
+        }
+
         const embed = buildRanksEmbed(interaction.guildId);
         if (!embed) return interaction.reply('No one is on the ranking yet.');
         return interaction.reply({ embeds: [embed] });
@@ -650,6 +978,19 @@ client.on(Events.InteractionCreate, async (interaction) => {
         if (!scrim) return interaction.editReply('❌ Scrim not found.');
         return interaction.editReply(`✅ Scrim **#${id}** (${scrim.title}) cancelled and its announcement removed.`);
       }
+
+      case 'sethp': {
+        if (!isAdmin(interaction.member)) {
+          return interaction.reply(hidden('❌ Only admins can use this command.'));
+        }
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+        if (interaction.options.getBoolean('disable')) {
+          return interaction.editReply(disableHoneypot(interaction.guildId));
+        }
+        const channel = interaction.options.getChannel('channel') ?? interaction.channel;
+        return interaction.editReply(await setupHoneypot(interaction.guild, channel));
+      }
     }
   } catch (err) {
     console.error('❌ Interaction error:', err);
@@ -668,6 +1009,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
 client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot) return;
   if (!message.guild) return; // commands only work in servers
+
+  // Honeypot: kick anyone who chats in the honeypot channel (admins are ignored)
+  if (await handleHoneypot(message)) return;
 
   const command = message.content.trim().split(/\s+/)[0].toLowerCase();
 
@@ -693,6 +1037,20 @@ client.on(Events.MessageCreate, async (message) => {
 
   // !ranks command (everyone)
   if (command === '!ranks') {
+    // !ranks @user -> rank card with profile picture, kills and rank number
+    const target = message.mentions.users.first();
+    if (target) {
+      if (target.bot) return message.reply('❌ Bots are not on the ranking.');
+      try {
+        const member = message.mentions.members?.first();
+        const card = await buildRankCard(message.guild.id, target, member?.displayName ?? target.username);
+        return message.reply({ files: [card] });
+      } catch (err) {
+        console.error('❌ Failed to build rank card:', err);
+        return message.reply('❌ I could not make the rank card. Check that I can attach files in this channel.');
+      }
+    }
+
     const embed = buildRanksEmbed(message.guild.id);
     if (!embed) return message.reply('No one is on the ranking yet.');
     return message.reply({ embeds: [embed] });
@@ -726,6 +1084,19 @@ client.on(Events.MessageCreate, async (message) => {
 
     const { removed, total } = removeKills(message.guild.id, target.id, amount);
     return message.reply(`✅ Removed **${removed}** kills from ${target}. Total: **${total}**`);
+  }
+
+  // !sethp [#channel] / !sethp off (admin only)
+  if (command === '!sethp') {
+    if (!isAdmin(message.member)) {
+      return message.reply('❌ Only admins can use this command.');
+    }
+
+    const arg = message.content.trim().split(/\s+/)[1]?.toLowerCase();
+    if (arg === 'off') return message.reply(disableHoneypot(message.guild.id));
+
+    const channel = message.mentions.channels.first() ?? message.channel;
+    return message.reply(await setupHoneypot(message.guild, channel));
   }
 
   // !setscrim [clan] [clan] [formats] [banned] [rules] [private server] [time]
