@@ -10,7 +10,11 @@ const {
   SlashCommandBuilder,
   MessageFlags,
   AttachmentBuilder,
-  ChannelType
+  ChannelType,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ComponentType
 } = require('discord.js');
 const { createCanvas, loadImage } = require('@napi-rs/canvas'); // npm install @napi-rs/canvas
 
@@ -890,13 +894,230 @@ function cashLeaderboard(guildId) {
   };
 }
 
+
+// ---------- Blackjack (!gc blackjack / !gc bj / /gcash blackjack) ----------
+// The bet is taken when the game starts. Win = you get 2.5x your bet back,
+// lose = the bet is gone, push (same total) = the bet is returned.
+// Dealer draws until 17 or more. Games live in memory (a bot restart cancels a running game).
+const BJ_MULTIPLIER = 2.5;
+const BJ_SUITS = ['♠', '♥', '♦', '♣'];
+const BJ_RANKS = ['A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
+const bjActive = new Set(); // "guildId:userId" of players with a running game
+const bjKey = (guildId, userId) => `${guildId}:${userId}`;
+
+function bjNewDeck() {
+  const deck = [];
+  for (const suit of BJ_SUITS) for (const rank of BJ_RANKS) deck.push({ rank, suit });
+  for (let i = deck.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [deck[i], deck[j]] = [deck[j], deck[i]];
+  }
+  return deck;
+}
+
+function bjValue(hand) {
+  let total = 0;
+  let aces = 0;
+  for (const { rank } of hand) {
+    if (rank === 'A') {
+      aces++;
+      total += 11;
+    } else if (['J', 'Q', 'K'].includes(rank)) {
+      total += 10;
+    } else {
+      total += Number(rank);
+    }
+  }
+  while (total > 21 && aces > 0) {
+    total -= 10;
+    aces--;
+  }
+  return total;
+}
+
+const bjCard = (c) => `\`${c.rank}${c.suit}\``;
+const bjHand = (hand) => hand.map(bjCard).join(' ');
+
+// Takes the bet and deals the cards. Returns { error } or { game }.
+function cashBlackjackStart(guildId, user, amount) {
+  if (!validAmount(amount)) return { error: '❌ The bet must be a whole number above 0.' };
+  if (bjActive.has(bjKey(guildId, user.id))) {
+    return { error: '❌ You already have a blackjack game running. Finish it first.' };
+  }
+
+  const balance = getCash(guildId, user.id);
+  if (balance < amount) return { error: `❌ You only have ${fmtCash(balance)}.` };
+
+  const acc = getAccount(guildId, user.id);
+  acc.cash -= amount; // bet is taken now, payout is added when the game ends
+  saveCash();
+  bjActive.add(bjKey(guildId, user.id));
+
+  const deck = bjNewDeck();
+  return {
+    game: {
+      guildId,
+      user,
+      bet: amount,
+      deck,
+      player: [deck.pop(), deck.pop()],
+      dealer: [deck.pop(), deck.pop()]
+    }
+  };
+}
+
+// Dealer plays, the winner is decided and the payout is added. Returns { type, payout }.
+function bjFinish(game) {
+  const playerTotal = bjValue(game.player);
+  if (playerTotal <= 21) {
+    while (bjValue(game.dealer) < 17) game.dealer.push(game.deck.pop());
+  }
+  const dealerTotal = bjValue(game.dealer);
+
+  let type;
+  if (playerTotal > 21) type = 'bust';
+  else if (dealerTotal > 21 || playerTotal > dealerTotal) type = 'win';
+  else if (playerTotal === dealerTotal) type = 'push';
+  else type = 'lose';
+
+  let payout = 0;
+  if (type === 'win') payout = Math.floor(game.bet * BJ_MULTIPLIER);
+  if (type === 'push') payout = game.bet;
+
+  if (payout > 0) {
+    getAccount(game.guildId, game.user.id).cash += payout;
+    saveCash();
+  }
+  return { type, payout };
+}
+
+function bjEmbed(game, outcome = null) {
+  const dealerCards = outcome ? bjHand(game.dealer) : `${bjCard(game.dealer[0])} \`??\``;
+  const dealerTotal = outcome ? bjValue(game.dealer) : bjValue([game.dealer[0]]);
+  const playerTotal = bjValue(game.player);
+
+  const embed = new EmbedBuilder()
+    .setTitle('🃏 Blackjack')
+    .setColor(CASH_COLOR)
+    .addFields(
+      { name: `Dealer (${dealerTotal})`, value: dealerCards },
+      { name: `${game.user.displayName ?? game.user.username} (${playerTotal})`, value: bjHand(game.player) }
+    );
+
+  if (!outcome) {
+    return embed.setFooter({
+      text: `Bet: ${game.bet.toLocaleString('en-US')} • Win pays ${BJ_MULTIPLIER}x • Dealer stands on 17`
+    });
+  }
+
+  const balance = fmtCash(getCash(game.guildId, game.user.id));
+  const bet = fmtCash(game.bet);
+  if (outcome.type === 'win') {
+    embed
+      .setColor(0x2ecc71)
+      .setDescription(`🎉 **You won!** You bet ${bet} and got ${fmtCash(outcome.payout)} back.\nBalance: ${balance}`);
+  } else if (outcome.type === 'push') {
+    embed
+      .setColor(0x95a5a6)
+      .setDescription(`🤝 **Push.** Same total as the dealer, your ${bet} bet was returned.\nBalance: ${balance}`);
+  } else {
+    embed
+      .setColor(0xe74c3c)
+      .setDescription(
+        `${outcome.type === 'bust' ? '💥 **Bust!**' : '😢 **You lost.**'} You lost your ${bet} bet.\nBalance: ${balance}`
+      );
+  }
+  return embed;
+}
+
+const bjRow = (disabled = false) =>
+  new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('bj_hit').setLabel('Hit').setStyle(ButtonStyle.Primary).setDisabled(disabled),
+    new ButtonBuilder().setCustomId('bj_stand').setLabel('Stand').setStyle(ButtonStyle.Secondary).setDisabled(disabled)
+  );
+
+// send(payload) must post the message and resolve to it (works for ! commands and slash commands).
+async function playBlackjack(send, game) {
+  const key = bjKey(game.guildId, game.user.id);
+  let finished = false;
+
+  const finish = async (update) => {
+    if (finished) return;
+    finished = true;
+    bjActive.delete(key);
+    const outcome = bjFinish(game);
+    await update({ embeds: [bjEmbed(game, outcome)], components: [] });
+  };
+
+  // 21 on the first two cards: settled straight away
+  if (bjValue(game.player) === 21) {
+    finished = true;
+    bjActive.delete(key);
+    const outcome = bjFinish(game);
+    try {
+      return await send({ embeds: [bjEmbed(game, outcome)] });
+    } catch (err) {
+      console.error('❌ Blackjack message failed:', err);
+      return;
+    }
+  }
+
+  let msg;
+  try {
+    msg = await send({ embeds: [bjEmbed(game)], components: [bjRow()] });
+  } catch (err) {
+    // The game could not be shown: give the bet back
+    console.error('❌ Blackjack message failed:', err);
+    finished = true;
+    bjActive.delete(key);
+    getAccount(game.guildId, game.user.id).cash += game.bet;
+    saveCash();
+    return;
+  }
+
+  const collector = msg.createMessageComponentCollector({ componentType: ComponentType.Button, idle: 60 * 1000 });
+
+  collector.on('collect', async (i) => {
+    try {
+      if (i.user.id !== game.user.id) {
+        return await i.reply(hidden('❌ This is not your game. Start your own with `!gc bj [amount]`.'));
+      }
+
+      if (i.customId === 'bj_hit') {
+        game.player.push(game.deck.pop());
+        if (bjValue(game.player) >= 21) {
+          const done = finish((p) => i.update(p));
+          collector.stop('done');
+          return await done;
+        }
+        return await i.update({ embeds: [bjEmbed(game)], components: [bjRow()] });
+      }
+
+      if (i.customId === 'bj_stand') {
+        const done = finish((p) => i.update(p));
+        collector.stop('done');
+        return await done;
+      }
+    } catch (err) {
+      console.error('❌ Blackjack button failed:', err);
+    }
+  });
+
+  // No answer for 60 seconds: the game stands automatically
+  collector.on('end', (_, reason) => {
+    if (reason === 'done' || finished) return;
+    finish((p) => msg.edit(p)).catch((err) => console.error('❌ Blackjack timeout failed:', err));
+  });
+}
+
 const GCASH_USAGE = [
   '**Ghost Cash commands:**',
   '`!gcash` — your balance (`!gcash @user` for someone else)',
   '`!gc daily` — claim 500 Ghost cash (resets 00:00 GMT+8)',
   '`!gc send @user [amount]` — give cash to another member',
   '`!gc lb` — leaderboard',
-  '`!gc coinflip [amount]` — win and get 2x your bet'
+  '`!gc coinflip [amount]` — win and get 2x your bet',
+  '`!gc blackjack [amount]` (or `!gc bj`) — win and get 2.5x your bet'
 ].join('\n');
 
 // ---------- Links (!link / /link) ----------
@@ -917,52 +1138,103 @@ function buildLinkEmbed() {
     );
 }
 
-// ---------- Help ----------
-function buildHelpEmbed() {
+// ---------- Help (one page per category, switch with the buttons) ----------
+const HELP_PAGES = [
+  {
+    label: 'General',
+    emoji: '📘',
+    color: 0x3498db,
+    lines: [
+      '`/ping` — Check if the bot is online.',
+      '`/hello` — The bot greets you.',
+      '`/info` — Shows info about the bot.',
+      '`/link` — Shows all the links and private servers. Prefix version: `!link`',
+      '`/help` — Shows this list of commands. Prefix version: `!help`'
+    ]
+  },
+  {
+    label: 'Ranking',
+    emoji: '🏆',
+    color: 0xf1c40f,
+    lines: [
+      '`/ranks` — Shows the top 10 members by kills, highest first. Prefix version: `!ranks`',
+      '`/ranks user` — Shows a rank card with that member\'s profile picture, kills and rank number. Prefix version: `!ranks @user`'
+    ]
+  },
+  {
+    label: 'Ghost Cash',
+    emoji: '👻',
+    color: CASH_COLOR,
+    lines: [
+      '`!gcash` — Shows your Ghost cash balance (`!gcash @user` for someone else).',
+      '`!gc daily` — Claim **500** Ghost cash. Resets every 00:00 GMT+8.',
+      '`!gc send @user amount` — Give Ghost cash to another member.',
+      '`!gc lb` — Shows the Ghost cash leaderboard (also `!gcash leaderboard`).',
+      '`!gc coinflip amount` — Win and you get **2x** your bet, lose and it is gone.',
+      '`!gc blackjack amount` (or `!gc bj amount`) — Beat the dealer with the Hit / Stand buttons. Win and you get **2.5x** your bet, lose and it is gone. A tie returns your bet.',
+      'All of these also work as `/gcash balance`, `daily`, `send`, `leaderboard`, `coinflip` and `blackjack`.'
+    ]
+  },
+  {
+    label: 'Admin only',
+    emoji: '🛡️',
+    color: 0xe74c3c,
+    lines: [
+      '`/akill user amount` — Adds kills to a member. Prefix version: `!akill @user [amount]`',
+      '`/rkill user amount` — Removes kills from a member. Prefix version: `!rkill @user [amount]`',
+      '`/setscrim` — Posts a scrim announcement (GMT+8, live countdown, scrim ID) and pings the hato role 1 hour before. Prefix version: `!setscrim [clan] [clan] [formats] [banned styles] [rules] [private server] [time]`',
+      '`/cancelscrim` — Removes a scrim announcement by its scrim ID. Prefix version: `!cancelscrim [scrimid]`',
+      '`/sethp` — Sets up a honeypot channel: anyone who chats there is DMed, kicked, and has their last 10 minutes of messages deleted. Use `!sethp` in the channel (or `!sethp #channel`), and `!sethp off` to disable it.'
+    ]
+  }
+];
+
+function buildHelpPage(index) {
+  const page = HELP_PAGES[index];
   return new EmbedBuilder()
-    .setTitle('📖 Syr Commands')
-    .setDescription('Every command works as a slash command (`/`) or with the `!` prefix.')
-    .setColor(0x3498db)
-    .addFields(
-      {
-        name: 'General',
-        value: [
-          '`/ping` — Check if the bot is online.',
-          '`/hello` — The bot greets you.',
-          '`/info` — Shows info about the bot.',
-          '`/link` — Shows all the links and private servers. Prefix version: `!link`',
-          '`/help` — Shows this list of commands.'
-        ].join('\n')
-      },
-      {
-        name: 'Ranking',
-        value: [
-          '`/ranks` — Shows the top 10 members by kills, highest first.',
-          '`/ranks user` — Shows a rank card with that member\'s profile picture, kills and rank number. Prefix version: `!ranks @user`'
-        ].join('\n')
-      },
-      {
-        name: 'Ghost Cash 👻',
-        value: [
-          '`!gcash` — Shows your Ghost cash balance (`!gcash @user` for someone else).',
-          '`!gc daily` — Claim **500** Ghost cash. Resets every 00:00 GMT+8.',
-          '`!gc send @user amount` — Give Ghost cash to another member.',
-          '`!gc lb` — Shows the Ghost cash leaderboard (also `!gcash leaderboard`).',
-          '`!gc coinflip amount` — Win and you get **2x** your bet, lose and it is gone.',
-          'All of these also work as `/gcash balance`, `send`, `leaderboard`, `coinflip` and `daily`.'
-        ].join('\n')
-      },
-      {
-        name: 'Admin only',
-        value: [
-          '`/akill user amount` — Adds kills to a member.',
-          '`/rkill user amount` — Removes kills from a member.',
-          '`/setscrim` — Posts a scrim announcement (GMT+8, live countdown, scrim ID) and pings the hato role 1 hour before. Prefix version: `!setscrim [clan] [clan] [formats] [banned styles] [rules] [private server] [time]`',
-          '`/cancelscrim` — Removes a scrim announcement by its scrim ID.',
-          '`/sethp` — Sets up a honeypot channel: anyone who chats there is DMed, kicked, and has their last 10 minutes of messages deleted. Use `!sethp` in the channel (or `!sethp #channel`), and `!sethp off` to disable it.'
-        ].join('\n')
+    .setTitle(`📖 Syr Commands — ${page.label} ${page.emoji}`)
+    .setDescription(
+      `Every command works as a slash command (\`/\`) or with the \`!\` prefix.\n\n${page.lines.join('\n')}`
+    )
+    .setColor(page.color)
+    .setFooter({ text: `Page ${index + 1}/${HELP_PAGES.length} • ${page.label}` });
+}
+
+function buildHelpRow(active, disabled = false) {
+  return new ActionRowBuilder().addComponents(
+    HELP_PAGES.map((page, i) =>
+      new ButtonBuilder()
+        .setCustomId(`help:${i}`)
+        .setLabel(page.label)
+        .setEmoji(page.emoji)
+        .setStyle(i === active ? ButtonStyle.Primary : ButtonStyle.Secondary)
+        .setDisabled(disabled)
+    )
+  );
+}
+
+// send(payload) must post the message and resolve to it (works for !help and /help).
+async function sendHelp(send, userId) {
+  let current = 0;
+  const msg = await send({ embeds: [buildHelpPage(current)], components: [buildHelpRow(current)] });
+  const collector = msg.createMessageComponentCollector({ componentType: ComponentType.Button, time: 2 * 60 * 1000 });
+
+  collector.on('collect', async (i) => {
+    try {
+      if (i.user.id !== userId) {
+        return await i.reply(hidden('❌ Only the person who opened this help can switch pages. Use `/help` for your own.'));
       }
-    );
+      current = Number(i.customId.split(':')[1]);
+      await i.update({ embeds: [buildHelpPage(current)], components: [buildHelpRow(current)] });
+    } catch (err) {
+      console.error('❌ Help button failed:', err);
+    }
+  });
+
+  // Buttons stop working after 2 minutes, so grey them out
+  collector.on('end', () => {
+    msg.edit({ components: [buildHelpRow(current, true)] }).catch(() => {});
+  });
 }
 
 // ---------- Slash command definitions ----------
@@ -974,7 +1246,7 @@ const slashCommands = [
   new SlashCommandBuilder().setName('link').setDescription('Show all the links and private servers'),
   new SlashCommandBuilder()
     .setName('gcash')
-    .setDescription('Ghost cash: balance, daily, send, leaderboard and coinflip')
+    .setDescription('Ghost cash: balance, daily, send, leaderboard, coinflip and blackjack')
     .addSubcommand((s) =>
       s
         .setName('balance')
@@ -996,6 +1268,14 @@ const slashCommands = [
       s
         .setName('coinflip')
         .setDescription('Bet Ghost cash: win and you get 2x your bet')
+        .addIntegerOption((o) =>
+          o.setName('amount').setDescription('How much to bet').setMinValue(1).setRequired(true)
+        )
+    )
+    .addSubcommand((s) =>
+      s
+        .setName('blackjack')
+        .setDescription('Play blackjack: win and you get 2.5x your bet')
         .addIntegerOption((o) =>
           o.setName('amount').setDescription('How much to bet').setMinValue(1).setRequired(true)
         )
@@ -1124,7 +1404,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return interaction.reply('I am Syr, a Discord bot made by Adrian!');
 
       case 'help':
-        return interaction.reply({ embeds: [buildHelpEmbed()] });
+        return sendHelp(async (payload) => {
+          await interaction.reply(payload);
+          return interaction.fetchReply();
+        }, interaction.user.id);
 
       case 'link':
         return interaction.reply({ embeds: [buildLinkEmbed()] });
@@ -1148,6 +1431,15 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const sub = interaction.options.getSubcommand();
         const gid = interaction.guildId;
         let result;
+
+        if (sub === 'blackjack') {
+          const start = cashBlackjackStart(gid, interaction.user, interaction.options.getInteger('amount', true));
+          if (start.error) return interaction.reply(hidden(start.error));
+          return playBlackjack(async (payload) => {
+            await interaction.reply(payload);
+            return interaction.fetchReply();
+          }, start.game);
+        }
 
         if (sub === 'balance') {
           result = cashBalance(gid, interaction.options.getUser('user') ?? interaction.user);
@@ -1284,7 +1576,7 @@ client.on(Events.MessageCreate, async (message) => {
 
   // !help command
   if (command === '!help') {
-    return message.reply({ embeds: [buildHelpEmbed()] });
+    return sendHelp((payload) => message.reply(payload), message.author.id);
   }
 
   // !gcash / !gc  (Ghost cash)
@@ -1292,6 +1584,7 @@ client.on(Events.MessageCreate, async (message) => {
   //   !gc send @user [amount]   give cash
   //   !gc lb | leaderboard      leaderboard
   //   !gc coinflip [amount]     50/50, win = 2x bet
+  //   !gc blackjack|bj [amount] Hit / Stand buttons, win = 2.5x bet
   //   !gc daily                 claim 500, resets 00:00 GMT+8
   if (command === '!gcash' || command === '!gc') {
     const args = message.content.trim().split(/\s+/).slice(1);
@@ -1310,6 +1603,11 @@ client.on(Events.MessageCreate, async (message) => {
     } else if (sub === 'coinflip' || sub === 'cf') {
       if (isNaN(amount)) return message.reply('Usage: `!gc coinflip [amount]`');
       result = cashCoinflip(gid, message.author, amount);
+    } else if (sub === 'blackjack' || sub === 'bj') {
+      if (isNaN(amount)) return message.reply('Usage: `!gc blackjack [amount]`');
+      const start = cashBlackjackStart(gid, message.author, amount);
+      if (start.error) return message.reply(start.error);
+      return playBlackjack((payload) => message.reply(payload), start.game);
     } else if (sub === 'daily') {
       result = cashDaily(gid, message.author);
     } else if (!sub || mentioned) {
