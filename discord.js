@@ -20,8 +20,8 @@ const { createCanvas, loadImage } = require('@napi-rs/canvas'); // npm install @
 //   HATO_ROLE_ID    = ID of the role pinged 1 hour before a scrim (otherwise a role named "hato" is used)
 //   SCRIM_ROLE_IDS  = comma-separated role IDs allowed to use setscrim / cancelscrim (admins always can)
 //
-// Optional: put an image named rank-background.png (or .jpg) next to this file to use it as the
-// background of the !ranks @user card. Without it, a built-in gradient background is used.
+// The !ranks @user card uses the image named rank-background.png (or .jpg / .gif) placed next to this file.
+// Without it, a built-in gradient background is used.
 //
 // The honeypot (!sethp) needs these bot permissions: View Channels, Read Message History,
 // Manage Messages and Kick Members. The bot's role must also be ABOVE the members it should kick.
@@ -100,9 +100,18 @@ function buildRanksEmbed(guildId) {
 }
 
 // ---------- Rank card (image for !ranks @user) ----------
-const RANK_BG_FILES = ['rank-background.png', 'rank-background.jpg', 'rank-background.jpeg'].map((f) =>
-  path.join(__dirname, f)
-);
+// Put your background image next to this file with one of these names.
+// (A .gif is used as a still image — only its first frame is drawn.)
+const RANK_BG_FILES = [
+  'rank-background.png',
+  'rank-background.jpg',
+  'rank-background.jpeg',
+  'rank-background.gif'
+].map((f) => path.join(__dirname, f));
+
+// Which part of the background stays visible when it has to be cropped to fit the card.
+// 0 = top of the image, 1 = bottom. 0.4 keeps the sword and the flowers in view.
+const RANK_BG_FOCUS_Y = 0.4;
 
 // Returns { rank, kills, total }. rank is null when the user has no kills yet.
 function getUserRank(guildId, userId) {
@@ -127,6 +136,7 @@ async function loadAvatar(user) {
   }
 }
 
+// Returns true if the custom background image was used, false if the default gradient was drawn
 async function drawRankBackground(ctx, W, H) {
   const file = RANK_BG_FILES.find((f) => fs.existsSync(f));
   if (file) {
@@ -135,10 +145,12 @@ async function drawRankBackground(ctx, W, H) {
       const scale = Math.max(W / img.width, H / img.height); // "cover" the whole card
       const w = img.width * scale;
       const h = img.height * scale;
-      ctx.drawImage(img, (W - w) / 2, (H - h) / 2, w, h);
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.35)';
+      const x = (W - w) / 2;
+      const y = (H - h) * RANK_BG_FOCUS_Y; // crop around the focus point instead of the exact centre
+      ctx.drawImage(img, x, y, w, h);
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.10)'; // very light, the image is already dark
       ctx.fillRect(0, 0, W, H);
-      return;
+      return true;
     } catch (err) {
       console.error('❌ Could not load custom rank background, using the default one:', err);
     }
@@ -163,6 +175,7 @@ async function drawRankBackground(ctx, W, H) {
     ctx.fillStyle = color;
     ctx.fill();
   }
+  return false;
 }
 
 function fitText(ctx, text, maxWidth) {
@@ -181,10 +194,11 @@ async function buildRankCard(guildId, user, displayName) {
   const canvas = createCanvas(W, H);
   const ctx = canvas.getContext('2d');
 
-  await drawRankBackground(ctx, W, H);
+  const customBg = await drawRankBackground(ctx, W, H);
 
   // Dark panel so the text is readable on any background
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.50)';
+  // (lighter when the custom image is used, so the artwork stays visible)
+  ctx.fillStyle = customBg ? 'rgba(0, 0, 0, 0.30)' : 'rgba(0, 0, 0, 0.50)';
   ctx.beginPath();
   ctx.roundRect(24, 24, W - 48, H - 48, 24);
   ctx.fill();
