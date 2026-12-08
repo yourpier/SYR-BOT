@@ -756,21 +756,22 @@ async function checkScrimReminders() {
 }
 
 // ---------- Links (!link / /link) ----------
-// Edit this text to change what the command shows. Link previews are hidden so the message stays compact.
-const LINK_MESSAGE = [
-  'Shiroi Yūrei Information Table',
-  '',
-  '**Tiktok account**',
-  '· https://www.tiktok.com/@shiroi.yurei_?_r=1&_t=ZT-9ByQkFZ3kVj',
-  '**Gakuran private server**',
-  '· https://www.roblox.com/share?code=93695753b27dec4ab55025b1a2a7a0eb&type=Server',
-  '**Kizuna ps**',
-  '· YKT FDU',
-  '**Gakuran ps code**',
-  '· FS96D2',
-  '**Shiroi Yūrei Website**',
-  '· https://leviathan.rorunao.workers.dev/'
-].join('\n');
+// Edit the fields below to change what the command shows.
+function buildLinkEmbed() {
+  return new EmbedBuilder()
+    .setTitle('Shiroi Yūrei Information Table')
+    .setColor(0xffffff)
+    .addFields(
+      { name: 'Tiktok account', value: '· https://www.tiktok.com/@shiroi.yurei_?_r=1&_t=ZT-9ByQkFZ3kVj' },
+      {
+        name: 'Gakuran private server',
+        value: '· https://www.roblox.com/share?code=93695753b27dec4ab55025b1a2a7a0eb&type=Server'
+      },
+      { name: 'Kizuna ps', value: '· YKT FDU' },
+      { name: 'Gakuran ps code', value: '· FS96D2' },
+      { name: 'Shiroi Yūrei Website', value: '· https://leviathan.rorunao.workers.dev/' }
+    );
+}
 
 // ---------- Help ----------
 function buildHelpEmbed() {
@@ -943,7 +944,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return interaction.reply({ embeds: [buildHelpEmbed()] });
 
       case 'link':
-        return interaction.reply({ content: LINK_MESSAGE, flags: MessageFlags.SuppressEmbeds });
+        return interaction.reply({ embeds: [buildLinkEmbed()] });
 
       case 'ranks': {
         const target = interaction.options.getUser('user');
@@ -1068,7 +1069,7 @@ client.on(Events.MessageCreate, async (message) => {
 
   // !link command (everyone)
   if (command === '!link') {
-    return message.reply({ content: LINK_MESSAGE, flags: MessageFlags.SuppressEmbeds });
+    return message.reply({ embeds: [buildLinkEmbed()] });
   }
 
   // !help command
