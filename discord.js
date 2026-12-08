@@ -755,6 +755,23 @@ async function checkScrimReminders() {
   if (changed) saveScrims();
 }
 
+// ---------- Links (!link / /link) ----------
+// Edit this text to change what the command shows. Link previews are hidden so the message stays compact.
+const LINK_MESSAGE = [
+  'Shiroi Yūrei Information Table',
+  '',
+  '**Tiktok account**',
+  '· https://www.tiktok.com/@shiroi.yurei_?_r=1&_t=ZT-9ByQkFZ3kVj',
+  '**Gakuran private server**',
+  '· https://www.roblox.com/share?code=93695753b27dec4ab55025b1a2a7a0eb&type=Server',
+  '**Kizuna ps**',
+  '· YKT FDU',
+  '**Gakuran ps code**',
+  '· FS96D2',
+  '**Shiroi Yūrei Website**',
+  '· https://leviathan.rorunao.workers.dev/'
+].join('\n');
+
 // ---------- Help ----------
 function buildHelpEmbed() {
   return new EmbedBuilder()
@@ -768,6 +785,7 @@ function buildHelpEmbed() {
           '`/ping` — Check if the bot is online.',
           '`/hello` — The bot greets you.',
           '`/info` — Shows info about the bot.',
+          '`/link` — Shows all the links and private servers. Prefix version: `!link`',
           '`/help` — Shows this list of commands.'
         ].join('\n')
       },
@@ -797,6 +815,7 @@ const slashCommands = [
   new SlashCommandBuilder().setName('hello').setDescription('The bot greets you'),
   new SlashCommandBuilder().setName('info').setDescription('Shows info about the bot'),
   new SlashCommandBuilder().setName('help').setDescription('Shows all commands and how they work'),
+  new SlashCommandBuilder().setName('link').setDescription('Show all the links and private servers'),
   new SlashCommandBuilder()
     .setName('ranks')
     .setDescription('Shows the top 10 members by kills, or one member\'s rank card')
@@ -923,6 +942,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
       case 'help':
         return interaction.reply({ embeds: [buildHelpEmbed()] });
 
+      case 'link':
+        return interaction.reply({ content: LINK_MESSAGE, flags: MessageFlags.SuppressEmbeds });
+
       case 'ranks': {
         const target = interaction.options.getUser('user');
         if (target) {
@@ -1042,6 +1064,11 @@ client.on(Events.MessageCreate, async (message) => {
   // !info command
   if (message.content === '!info') {
     message.reply('I am Syr, a Discord bot made by Adrian!');
+  }
+
+  // !link command (everyone)
+  if (command === '!link') {
+    return message.reply({ content: LINK_MESSAGE, flags: MessageFlags.SuppressEmbeds });
   }
 
   // !help command
