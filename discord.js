@@ -612,12 +612,12 @@ function buildAnnouncement({ id, clanA, clanB, formats, banned, rules, server, t
 
 const SETSCRIM_USAGE = [
   '**Usage:**',
-  '`!setscrim [clan] [clan] [formats] [banned styles] [rules] [private server] [time]`',
+  '`` `setscrim [clan] [clan] [formats] [banned styles] [rules] [private server] [time]` ``',
   '(or just use `/setscrim` and fill in the boxes)',
   '',
   '**Example:**',
   '```',
-  '!setscrim [SYR] [KUROKAZEN] [10 VS 10 | Gladiator, First to Three; 5 VS 5 | Gladiator, Best of Three] [All Mythics, Aikido, Muay Thai - Limited to 2] [No S-key [Clip for proof], Avoid Trash Talk] [KUROKAZEN] [2026-12-09 9:00 PM]',
+  '`setscrim [SYR] [KUROKAZEN] [10 VS 10 | Gladiator, First to Three; 5 VS 5 | Gladiator, Best of Three] [All Mythics, Aikido, Muay Thai - Limited to 2] [No S-key [Clip for proof], Avoid Trash Talk] [KUROKAZEN] [2026-12-09 9:00 PM]',
   '```',
   '• Separate multiple formats with `;` — anything after a `,` becomes a description line.',
   '• Separate banned styles and rules with `,` (use `[none]` to skip one).',
@@ -934,7 +934,7 @@ function cashLeaderboard(guildId) {
     .slice(0, 10);
 
   if (sorted.length === 0) {
-    return { content: 'No one has any Ghost cash yet. Use `!gc daily` to claim some!' };
+    return { content: 'No one has any Ghost cash yet. Use `` `gc daily` `` to claim some!' };
   }
 
   const medals = ['🥇', '🥈', '🥉'];
@@ -1140,7 +1140,7 @@ async function playBlackjack(send, game) {
   collector.on('collect', async (i) => {
     try {
       if (i.user.id !== game.user.id) {
-        return await i.reply(hidden('❌ This is not your game. Start your own with `!gc bj [amount]`.'));
+        return await i.reply(hidden('❌ This is not your game. Start your own with `` `gc bj [amount]` ``.'));
       }
 
       if (i.customId === 'bj_hit') {
@@ -1172,12 +1172,12 @@ async function playBlackjack(send, game) {
 
 const GCASH_USAGE = [
   '**Ghost Cash commands:**',
-  '`!gcash` — your balance (`!gcash @user` for someone else)',
-  '`!gc daily` — claim 500 Ghost cash (resets 00:00 GMT+8)',
-  '`!gc send @user [amount]` — give cash to another member',
-  '`!gc lb` — leaderboard',
-  '`!gc cf [amount] [heads/tails]` — 50/50 coinflip, win and get 2x your bet',
-  '`!gc blackjack [amount]` (or `!gc bj`) — win and get 2.5x your bet'
+  '`` `gcash` `` — your balance (`` `gcash @user` `` for someone else)',
+  '`` `gc daily` `` — claim 500 Ghost cash (resets 00:00 GMT+8)',
+  '`` `gc send @user [amount]` `` — give cash to another member',
+  '`` `gc lb` `` — leaderboard',
+  '`` `gc cf [amount] [heads/tails]` `` — 50/50 coinflip, win and get 2x your bet',
+  '`` `gc blackjack [amount]` `` (or `` `gc bj` ``) — win and get 2.5x your bet'
 ].join('\n');
 
 // ---------- Links (!link / /link) ----------
@@ -1208,8 +1208,8 @@ const HELP_PAGES = [
       '`/ping` — Check if the bot is online.',
       '`/hello` — The bot greets you.',
       '`/info` — Shows info about the bot.',
-      '`/link` — Shows all the links and private servers. Prefix version: `!link`',
-      '`/help` — Shows this list of commands. Prefix version: `!help`'
+      '`/link` — Shows all the links and private servers. Prefix version: `` `link` ``',
+      '`/help` — Shows this list of commands. Prefix version: `` `help` ``'
     ]
   },
   {
@@ -1217,8 +1217,8 @@ const HELP_PAGES = [
     emoji: '🏆',
     color: 0xf1c40f,
     lines: [
-      '`/ranks` — Shows the top 10 members by kills, highest first. Prefix version: `!ranks`',
-      '`/ranks user` — Shows a rank card with that member\'s profile picture, kills and rank number. Prefix version: `!ranks @user`'
+      '`/ranks` — Shows the top 10 members by kills, highest first. Prefix version: `` `ranks` ``',
+      '`/ranks user` — Shows a rank card with that member\'s profile picture, kills and rank number. Prefix version: `` `ranks @user` ``'
     ]
   },
   {
@@ -1226,12 +1226,12 @@ const HELP_PAGES = [
     emoji: '👻',
     color: CASH_COLOR,
     lines: [
-      '`!gcash` — Shows your Ghost cash balance (`!gcash @user` for someone else).',
-      '`!gc daily` — Claim **500** Ghost cash. Resets every 00:00 GMT+8.',
-      '`!gc send @user amount` — Give Ghost cash to another member.',
-      '`!gc lb` — Shows the Ghost cash leaderboard (also `!gcash leaderboard`).',
-      '`!gc cf amount [heads/tails]` (or `!gc coinflip`) — 50/50 coinflip with an animation. Pick a side (default heads). Win and you get **2x** your bet, lose and it is gone.',
-      '`!gc blackjack amount` (or `!gc bj amount`) — Beat the dealer with the Hit / Stand buttons. Win and you get **2.5x** your bet, lose and it is gone. A tie returns your bet.',
+      '`` `gcash` `` — Shows your Ghost cash balance (`` `gcash @user` `` for someone else).',
+      '`` `gc daily` `` — Claim **500** Ghost cash. Resets every 00:00 GMT+8.',
+      '`` `gc send @user amount` `` — Give Ghost cash to another member.',
+      '`` `gc lb` `` — Shows the Ghost cash leaderboard (also `` `gcash leaderboard` ``).',
+      '`` `gc cf amount [heads/tails]` `` (or `` `gc coinflip` ``) — 50/50 coinflip with an animation. Pick a side (default heads). Win and you get **2x** your bet, lose and it is gone.',
+      '`` `gc blackjack amount` `` (or `` `gc bj amount` ``) — Beat the dealer with the Hit / Stand buttons. Win and you get **2.5x** your bet, lose and it is gone. A tie returns your bet.',
       'All of these also work as `/gcash balance`, `daily`, `send`, `leaderboard`, `coinflip` and `blackjack`.'
     ]
   },
@@ -1240,11 +1240,11 @@ const HELP_PAGES = [
     emoji: '🛡️',
     color: 0xe74c3c,
     lines: [
-      '`/akill user amount` — Adds kills to a member. Prefix version: `!akill @user [amount]`',
-      '`/rkill user amount` — Removes kills from a member. Prefix version: `!rkill @user [amount]`',
-      '`/setscrim` — Posts a scrim announcement (GMT+8, live countdown, scrim ID) and pings the hato role 1 hour before. Prefix version: `!setscrim [clan] [clan] [formats] [banned styles] [rules] [private server] [time]`',
-      '`/cancelscrim` — Removes a scrim announcement by its scrim ID. Prefix version: `!cancelscrim [scrimid]`',
-      '`/sethp` — Sets up a honeypot channel: anyone who chats there is DMed, kicked, and has their last 10 minutes of messages deleted. Use `!sethp` in the channel (or `!sethp #channel`), and `!sethp off` to disable it.'
+      '`/akill user amount` — Adds kills to a member. Prefix version: `` `akill @user [amount]` ``',
+      '`/rkill user amount` — Removes kills from a member. Prefix version: `` `rkill @user [amount]` ``',
+      '`/setscrim` — Posts a scrim announcement (GMT+8, live countdown, scrim ID) and pings the hato role 1 hour before. Prefix version: `` `setscrim [clan] [clan] [formats] [banned styles] [rules] [private server] [time]` ``',
+      '`/cancelscrim` — Removes a scrim announcement by its scrim ID. Prefix version: `` `cancelscrim [scrimid]` ``',
+      '`/sethp` — Sets up a honeypot channel: anyone who chats there is DMed, kicked, and has their last 10 minutes of messages deleted. Use `` `sethp` `` in the channel (or `` `sethp #channel` ``), and `` `sethp off` `` to disable it.'
     ]
   }
 ];
@@ -1254,7 +1254,7 @@ function buildHelpPage(index) {
   return new EmbedBuilder()
     .setTitle(`📖 Syr Commands — ${page.label} ${page.emoji}`)
     .setDescription(
-      `Every command works as a slash command (\`/\`) or with the \`!\` prefix.\n\n${page.lines.join('\n')}`
+      `Every command works as a slash command (\`/\`) or with the \`\` \` \`\` prefix.\n\n${page.lines.join('\n')}`
     )
     .setColor(page.color)
     .setFooter({ text: `Page ${index + 1}/${HELP_PAGES.length} • ${page.label}` });
@@ -1633,27 +1633,27 @@ client.on(Events.MessageCreate, async (message) => {
   const command = message.content.trim().split(/\s+/)[0].toLowerCase();
 
   // !ping command
-  if (message.content === '!ping') {
+  if (message.content === '`ping') {
     message.reply('Pong! 🏓');
   }
 
   // !hello command
-  if (message.content === '!hello') {
+  if (message.content === '`hello') {
     message.reply(`Hello ${message.author.username}! 👋`);
   }
 
   // !info command
-  if (message.content === '!info') {
+  if (message.content === '`info') {
     message.reply('I am Syr, a Discord bot made by Adrian!');
   }
 
   // !link command (everyone)
-  if (command === '!link') {
+  if (command === '`link') {
     return message.reply({ embeds: [buildLinkEmbed()] });
   }
 
   // !help command
-  if (command === '!help') {
+  if (command === '`help') {
     return sendHelp((payload) => message.reply(payload), message.author.id);
   }
 
@@ -1664,7 +1664,7 @@ client.on(Events.MessageCreate, async (message) => {
   //   !gc cf [amount] [heads/tails]  50/50 with animation, win = 2x bet
   //   !gc blackjack|bj [amount] Hit / Stand buttons, win = 2.5x bet
   //   !gc daily                 claim 500, resets 00:00 GMT+8
-  if (command === '!gcash' || command === '!gc') {
+  if (command === '`gcash' || command === '`gc') {
     const args = message.content.trim().split(/\s+/).slice(1);
     const sub = args[0]?.toLowerCase();
     const gid = message.guild.id;
@@ -1676,17 +1676,17 @@ client.on(Events.MessageCreate, async (message) => {
     let result;
 
     if (sub === 'send') {
-      if (!mentioned || isNaN(amount)) return message.reply('Usage: `!gc send @user [amount]`');
+      if (!mentioned || isNaN(amount)) return message.reply('Usage: `` `gc send @user [amount]` ``');
       result = cashSend(gid, message.author, mentioned, amount);
     } else if (sub === 'lb' || sub === 'leaderboard') {
       result = cashLeaderboard(gid);
     } else if (sub === 'coinflip' || sub === 'cf') {
-      if (isNaN(amount)) return message.reply('Usage: `!gc cf [amount] [heads/tails]`');
+      if (isNaN(amount)) return message.reply('Usage: `` `gc cf [amount] [heads/tails]` ``');
       const start = cashCoinflipStart(gid, message.author, amount, side);
       if (start.error) return message.reply(start.error);
       return playCoinflip((payload) => message.reply(payload), start.game);
     } else if (sub === 'blackjack' || sub === 'bj') {
-      if (isNaN(amount)) return message.reply('Usage: `!gc blackjack [amount]`');
+      if (isNaN(amount)) return message.reply('Usage: `` `gc blackjack [amount]` ``');
       const start = cashBlackjackStart(gid, message.author, amount);
       if (start.error) return message.reply(start.error);
       return playBlackjack((payload) => message.reply(payload), start.game);
@@ -1703,7 +1703,7 @@ client.on(Events.MessageCreate, async (message) => {
   }
 
   // !ranks command (everyone)
-  if (command === '!ranks') {
+  if (command === '`ranks') {
     // !ranks @user -> rank card with profile picture, kills and rank number
     const target = message.mentions.users.first();
     if (target) {
@@ -1724,14 +1724,14 @@ client.on(Events.MessageCreate, async (message) => {
   }
 
   // !akill @user [amount] (admin only)
-  if (command === '!akill') {
+  if (command === '`akill') {
     if (!isAdmin(message.member)) {
       return message.reply('❌ Only admins can use this command.');
     }
 
     const { target, amount } = parseKillArgs(message);
     if (!target || target.bot || isNaN(amount) || amount <= 0) {
-      return message.reply('Usage: `!akill @user [amount]`');
+      return message.reply('Usage: `` `akill @user [amount]` ``');
     }
 
     const total = addKills(message.guild.id, target.id, amount);
@@ -1739,14 +1739,14 @@ client.on(Events.MessageCreate, async (message) => {
   }
 
   // !rkill @user [amount] (admin only)
-  if (command === '!rkill') {
+  if (command === '`rkill') {
     if (!isAdmin(message.member)) {
       return message.reply('❌ Only admins can use this command.');
     }
 
     const { target, amount } = parseKillArgs(message);
     if (!target || target.bot || isNaN(amount) || amount <= 0) {
-      return message.reply('Usage: `!rkill @user [amount]`');
+      return message.reply('Usage: `` `rkill @user [amount]` ``');
     }
 
     const { removed, total } = removeKills(message.guild.id, target.id, amount);
@@ -1754,7 +1754,7 @@ client.on(Events.MessageCreate, async (message) => {
   }
 
   // !sethp [#channel] / !sethp off (admin only)
-  if (command === '!sethp') {
+  if (command === '`sethp') {
     if (!isAdmin(message.member)) {
       return message.reply('❌ Only admins can use this command.');
     }
@@ -1767,7 +1767,7 @@ client.on(Events.MessageCreate, async (message) => {
   }
 
   // !setscrim [clan] [clan] [formats] [banned] [rules] [private server] [time]
-  if (command === '!setscrim') {
+  if (command === '`setscrim') {
     if (!canManageScrims(message.member)) {
       return message.reply('❌ You are not allowed to use this command.');
     }
@@ -1794,13 +1794,13 @@ client.on(Events.MessageCreate, async (message) => {
     message.delete().catch(() => {});
 
     return message.channel.send(
-      `✅ Scrim posted. **Scrim ID: ${result.id}** — use \`!cancelscrim ${result.id}\` to remove it.` +
+      `✅ Scrim posted. **Scrim ID: ${result.id}** — use \`\` \`cancelscrim ${result.id}\` \`\` to remove it.` +
         (result.reminderTooLate ? '\n⚠️ The scrim is less than 1 hour away, so no reminder will be sent.' : '')
     );
   }
 
   // !cancelscrim [scrimid]
-  if (command === '!cancelscrim') {
+  if (command === '`cancelscrim') {
     if (!canManageScrims(message.member)) {
       return message.reply('❌ You are not allowed to use this command.');
     }
@@ -1810,7 +1810,7 @@ client.on(Events.MessageCreate, async (message) => {
     const scrim = await removeScrim(message.guild.id, id);
 
     if (!scrim) {
-      return message.reply('❌ Scrim not found. Usage: `!cancelscrim [scrimid]`');
+      return message.reply('❌ Scrim not found. Usage: `` `cancelscrim [scrimid]` ``');
     }
     return message.reply(`✅ Scrim **#${id}** (${scrim.title}) cancelled and its announcement removed.`);
   }
