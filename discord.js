@@ -1307,9 +1307,9 @@ const slashCommands = [
   new SlashCommandBuilder().setName('link').setDescription('Show all the links and private servers'),
   new SlashCommandBuilder()
     .setName('confess')
-    .setDescription('Post a message anonymously')
+    .setDescription('Confess a message anonymously')
     .addStringOption((o) =>
-      o.setName('message').setDescription('What you want to confess').setRequired(true).setMaxLength(1000)
+      o.setName('message').setDescription('Your confession (posted anonymously)').setRequired(true).setMaxLength(1000)
     ),
   new SlashCommandBuilder()
     .setName('gcash')
@@ -1421,11 +1421,13 @@ const slashCommands = [
 async function registerSlashCommands() {
   try {
     if (process.env.GUILD_ID) {
-      await client.application.commands.set(slashCommands, process.env.GUILD_ID);
+      const done = await client.application.commands.set(slashCommands, process.env.GUILD_ID);
       console.log('✅ Slash commands registered for your server.');
+      console.log(`   ${[...done.values()].map((c) => '/' + c.name).join(', ')}`);
     } else {
-      await client.application.commands.set(slashCommands);
+      const done = await client.application.commands.set(slashCommands);
       console.log('✅ Slash commands registered globally (can take a while to appear).');
+      console.log(`   ${[...done.values()].map((c) => '/' + c.name).join(', ')}`);
     }
   } catch (err) {
     console.error('❌ Failed to register slash commands:', err);
