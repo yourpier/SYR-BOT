@@ -1210,7 +1210,7 @@ const HELP_PAGES = [
       '`/info` — Shows info about the bot.',
       '`/link` — Shows all the links and private servers. Prefix version: `` `link` ``',
       '`/help` — Shows this list of commands. Prefix version: `` `help` ``',
-      '`` `confess [message] `` — Posts your message anonymously and deletes your original. Prefix only. The bot needs Manage Messages.'
+      '`/confess message` — Posts your message anonymously. Prefix version: `` `confess [message] `` (also deletes your original and needs Manage Messages).'
     ]
   },
   {
@@ -1305,6 +1305,12 @@ const slashCommands = [
   new SlashCommandBuilder().setName('info').setDescription('Shows info about the bot'),
   new SlashCommandBuilder().setName('help').setDescription('Shows all commands and how they work'),
   new SlashCommandBuilder().setName('link').setDescription('Show all the links and private servers'),
+  new SlashCommandBuilder()
+    .setName('confess')
+    .setDescription('Post a message anonymously')
+    .addStringOption((o) =>
+      o.setName('message').setDescription('What you want to confess').setRequired(true).setMaxLength(1000)
+    ),
   new SlashCommandBuilder()
     .setName('gcash')
     .setDescription('Ghost cash: balance, daily, send, leaderboard, coinflip and blackjack')
@@ -1470,6 +1476,19 @@ client.on(Events.InteractionCreate, async (interaction) => {
       case 'info':
         return interaction.reply('I am Syr, a Discord bot made by Adrian!');
 
+      case 'confess': {
+        const text = interaction.options.getString('message', true).trim();
+        try {
+          // The bot posts it, so the embed has no author. Discord still shows the
+          // "used /confess" line in the channel (see the note in the reply).
+          await interaction.channel.send({ embeds: [buildConfessionEmbed(text)], allowedMentions: { parse: [] } });
+        } catch (err) {
+          console.error('❌ Confession post failed:', err);
+          return interaction.reply(hidden('❌ I could not post your confession in this channel.'));
+        }
+        return interaction.reply(hidden('✅ Your confession was posted anonymously.'));
+      }
+
       case 'help':
         return sendHelp(async (payload) => {
           await interaction.reply(payload);
@@ -1623,6 +1642,16 @@ client.on(Events.InteractionCreate, async (interaction) => {
   }
 });
 
+// ---------- Confession (shared by `confess and /confess) ----------
+// The embed never includes the author. The bot does not store who sent it.
+const buildConfessionEmbed = (text) =>
+  new EmbedBuilder()
+    .setTitle('🤫 Anonymous confession')
+    .setDescription(text)
+    .setColor(0x9b59b6)
+    .setFooter({ text: 'Sent anonymously' })
+    .setTimestamp();
+
 // ---------- Prefix (!) commands ----------
 client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot) return;
@@ -1670,14 +1699,7 @@ client.on(Events.MessageCreate, async (message) => {
 
     await message.channel
       .send({
-        embeds: [
-          new EmbedBuilder()
-            .setTitle('🤫 Anonymous confession')
-            .setDescription(text)
-            .setColor(0x9b59b6)
-            .setFooter({ text: 'Sent anonymously' })
-            .setTimestamp()
-        ],
+        embeds: [buildConfessionEmbed(text)],
         allowedMentions: { parse: [] } // no @everyone / @here pings from a confession
       })
       .catch((err) => console.error('❌ Confession post failed:', err));
