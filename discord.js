@@ -1209,7 +1209,8 @@ const HELP_PAGES = [
       '`/hello` — The bot greets you.',
       '`/info` — Shows info about the bot.',
       '`/link` — Shows all the links and private servers. Prefix version: `` `link` ``',
-      '`/help` — Shows this list of commands. Prefix version: `` `help` ``'
+      '`/help` — Shows this list of commands. Prefix version: `` `help` ``',
+      '`` `confess [message] `` — Posts your message anonymously and deletes your original. Prefix only. The bot needs Manage Messages.'
     ]
   },
   {
@@ -1645,6 +1646,42 @@ client.on(Events.MessageCreate, async (message) => {
   // !info command
   if (message.content === '`info') {
     message.reply('I am Syr, a Discord bot made by Adrian!');
+  }
+
+  // `confess [message]  post a message anonymously (the original is deleted)
+  if (command === '`confess') {
+    const text = message.content.trim().slice('`confess'.length).trim();
+    if (!text) return message.reply('Usage: `` `confess [message] ``');
+    if (text.length > 1000) return message.reply('❌ A confession can be at most 1000 characters.');
+
+    // Without Manage Messages the original cannot be removed, so nothing is posted
+    const me = message.guild.members.me ?? (await message.guild.members.fetchMe());
+    if (!me.permissions.has(PermissionsBitField.Flags.ManageMessages)) {
+      return message.reply('❌ I need the **Manage Messages** permission to keep confessions anonymous.');
+    }
+
+    // Delete the original first, then post. The bot does not store who sent it.
+    try {
+      await message.delete();
+    } catch (err) {
+      console.error('❌ Confess delete failed:', err);
+      return message.reply('❌ I could not delete your message, so nothing was posted.');
+    }
+
+    await message.channel
+      .send({
+        embeds: [
+          new EmbedBuilder()
+            .setTitle('🤫 Anonymous confession')
+            .setDescription(text)
+            .setColor(0x9b59b6)
+            .setFooter({ text: 'Sent anonymously' })
+            .setTimestamp()
+        ],
+        allowedMentions: { parse: [] } // no @everyone / @here pings from a confession
+      })
+      .catch((err) => console.error('❌ Confession post failed:', err));
+    return;
   }
 
   // !link command (everyone)
