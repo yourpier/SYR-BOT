@@ -560,6 +560,9 @@ async function setConfessEnabled(guild, enabled, channelLike, actor) {
     .filter(([, flag]) => perms && !perms.has(flag))
     .map(([name]) => name);
   if (missing.length) text += `\n⚠️ I am missing these permissions in ${channel}: **${missing.join(', ')}**.`;
+  if (!logConfig[guild.id]?.confess) {
+    text += '\n⚠️ Confessions are sent to the confess log thread for approval, and it is not set up yet. Run `/set confess log` or members cannot submit confessions.';
+  }
   return text;
 }
 
@@ -567,10 +570,10 @@ const LOG_KINDS = {
   confess: {
     label: 'Confess log',
     threadName: 'confess-log',
-    summary: 'who sent each confession',
+    summary: 'confessions waiting for approval and who sent them',
     intro:
       '🤫 **Confess log**\n' +
-      'Every confession sent in this server is logged here with the person who sent it.\n' +
+      'Every confession is sent here first, with the person who wrote it, and an admin presses **Approve** or **Decline**. Approved ones are posted anonymously.\n' +
       'Only people added to this thread and members with **Manage Threads** (like admins) can see it.'
   },
   mod: {
@@ -1694,7 +1697,7 @@ const HELP_PAGES = [
       '`/info` — Shows info about the bot.',
       '`/link` — Shows all the links and private servers. Prefix version: `` `link` ``',
       '`/help` — Shows this list of commands. Prefix version: `` `help` ``',
-      '`/confess message` — Posts your message anonymously. Prefix version: `` `confess [message] `` (also deletes your original and needs Manage Messages). If an admin turned on the confess log, admins can see who sent it.'
+      '`/confess message` — Sends your message to the admins. If an admin approves it, it is posted anonymously. Prefix version: `` `confess [message] `` (also deletes your original and needs Manage Messages). Admins can see who wrote it while reviewing.'
     ]
   },
   {
@@ -1731,7 +1734,7 @@ const HELP_PAGES = [
       '`/cancelscrim` — Removes a scrim announcement by its scrim ID. Prefix version: `` `cancelscrim [scrimid]` ``',
       '`/sethp` — Sets up a honeypot channel: anyone who chats there is DMed, kicked, and has their last 10 minutes of messages deleted. Use `` `sethp` `` in the channel (or `` `sethp #channel` ``), and `` `sethp off` `` to disable it.',
       '`/set confess toggle` — Turns confessions on or off. When turning on you pick ONE channel, and `/confess` only works there (off by default). Prefix version: `` `set confess on #channel `` / `` `set confess off ``',
-      '`/set confess log` — Creates a **private thread** that logs who sent each confession. Only admins (anyone with Manage Threads) and people added to it can see it. Prefix version: `` `set confess log [#channel|off] ``',
+      '`/set confess log` — Creates the **private thread** where confessions are sent for approval (Approve / Decline buttons, with the author shown). Needed for confessions to work. Only admins (anyone with Manage Threads) and people added to it can see it. Prefix version: `` `set confess log [#channel|off] ``',
       '`/set mod log` — Creates a **private thread** that logs moderator actions: the bot\'s admin commands, honeypot kicks, and bans, kicks, timeouts and deleted messages done in Discord. Prefix version: `` `set mod log [#channel|off] ``',
       'Bot **global admins** can use every admin command in every server.'
     ]
@@ -1991,6 +1994,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return interaction.respond(choices);
     }
 
+    if (interaction.isButton() && interaction.customId.startsWith('cfs:')) {
+      return handleConfessionReview(interaction);
+    }
+
     if (!interaction.isChatInputCommand()) return;
 
     if (!interaction.inGuild()) {
@@ -2011,18 +2018,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const blocked = confessBlockReason(interaction.guildId, interaction.channelId);
         if (blocked) return interaction.reply(hidden(blocked));
         const text = interaction.options.getString('message', true).trim();
-        let sent;
-        try {
-          // The bot posts it, so the embed has no author. Discord still shows the
-          // "used /confess" line in the channel (see the note in the reply).
-          sent = await interaction.channel.send({ embeds: [buildConfessionEmbed(text)], allowedMentions: { parse: [] } });
-        } catch (err) {
-          console.error('❌ Confession post failed:', err);
-          return interaction.reply(hidden('❌ I could not post your confession in this channel.'));
-        }
-        await interaction.reply(hidden('✅ Your confession was posted anonymously.'));
-        // If the confess log is on, the author is recorded in its private thread
-        return logConfession(interaction.guild, interaction.user, interaction.channel, sent, text);
+        const result = await submitConfession(interaction.guild, interaction.user, interaction.channel, text);
+        if (result.error) return interaction.reply(hidden(result.error));
+        return interaction.reply(hidden('✅ Your confession was sent to the admins for review. If it is approved it will be posted anonymously.'));
       }
 
       case 'help':
@@ -2228,6 +2226,138 @@ const buildConfessionEmbed = (text) =>
     .setFooter({ text: 'Sent anonymously' })
     .setTimestamp();
 
+// ---------- Confession approval ----------
+// A confession is NOT posted straight away. It is sent to the private confess log thread with the author's name
+// and two buttons. An admin presses Approve (the bot posts it anonymously in the confession channel) or Decline.
+// Pending confessions are saved to pending-confessions.json so the buttons keep working after a restart.
+const PENDING_FILE = path.join(__dirname, 'pending-confessions.json');
+const MAX_PENDING_PER_USER = 3;
+
+function loadPending() {
+  try {
+    return JSON.parse(fs.readFileSync(PENDING_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+// Structure: { [id]: { guildId, channelId, authorId, text } }
+const pendingConfessions = loadPending();
+const reviewingConfessions = new Set(); // ids being reviewed right now (stops two admins clicking at once)
+
+function savePending() {
+  fs.writeFileSync(PENDING_FILE, JSON.stringify(pendingConfessions, null, 2));
+}
+
+// Returns an error text if this user cannot submit a confession right now, otherwise null
+async function confessSubmitError(guild, authorId) {
+  const thread = await getLogThread(guild, 'confess');
+  if (!thread) {
+    return '❌ Confessions need an admin review thread, but it is not set up yet. An admin must run `/set confess log` first.';
+  }
+  const mine = Object.values(pendingConfessions).filter((c) => c.guildId === guild.id && c.authorId === authorId).length;
+  if (mine >= MAX_PENDING_PER_USER) {
+    return `❌ You already have ${MAX_PENDING_PER_USER} confessions waiting for approval. Wait until an admin reviews them.`;
+  }
+  return null;
+}
+
+// Sends the confession to the review thread. Returns { ok: true } or { error }.
+async function submitConfession(guild, author, channel, text) {
+  const error = await confessSubmitError(guild, author.id);
+  if (error) return { error };
+  const thread = await getLogThread(guild, 'confess');
+
+  const id = crypto.randomBytes(4).toString('hex');
+  const embed = new EmbedBuilder()
+    .setTitle('🤫 Confession waiting for approval')
+    .setColor(0xf1c40f)
+    .setDescription(text.slice(0, 4000))
+    .addFields(
+      { name: 'Author', value: userLabel(author).slice(0, 1024) },
+      { name: 'Will be posted in', value: `<#${channel.id}>`, inline: true },
+      { name: 'ID', value: id, inline: true }
+    )
+    .setTimestamp();
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`cfs:a:${id}`).setLabel('Approve').setStyle(ButtonStyle.Success).setEmoji('✅'),
+    new ButtonBuilder().setCustomId(`cfs:d:${id}`).setLabel('Decline').setStyle(ButtonStyle.Danger).setEmoji('❌')
+  );
+
+  try {
+    await thread.send({ embeds: [embed], components: [row], allowedMentions: { parse: [] } });
+  } catch (err) {
+    console.error('❌ Could not send the confession for review:', err);
+    return { error: '❌ I could not send your confession to the admins. Please try again later.' };
+  }
+
+  pendingConfessions[id] = { guildId: guild.id, channelId: channel.id, authorId: author.id, text };
+  savePending();
+  return { ok: true };
+}
+
+// Approve / Decline buttons
+async function handleConfessionReview(interaction) {
+  const [, action, id] = interaction.customId.split(':');
+
+  if (!interaction.inGuild() || !isAdmin(interaction.member)) {
+    return interaction.reply(hidden('❌ Only admins can review confessions.'));
+  }
+  const entry = pendingConfessions[id];
+  if (!entry || entry.guildId !== interaction.guildId) {
+    return interaction.reply(hidden('ℹ️ This confession was already reviewed.'));
+  }
+  if (reviewingConfessions.has(id)) {
+    return interaction.reply(hidden('⏳ Another admin is reviewing this one right now.'));
+  }
+  reviewingConfessions.add(id);
+
+  try {
+    await interaction.deferUpdate();
+    const approve = action === 'a';
+    let postedUrl = null;
+
+    if (approve) {
+      const target = await client.channels.fetch(entry.channelId).catch(() => null);
+      const sent = target?.isTextBased?.()
+        ? await target.send({ embeds: [buildConfessionEmbed(entry.text)], allowedMentions: { parse: [] } }).catch((err) => {
+            console.error('❌ Approved confession could not be posted:', err);
+            return null;
+          })
+        : null;
+      if (!sent) {
+        // Keep it pending so an admin can fix the permissions and press Approve again (or decline)
+        return interaction.followUp(hidden(`❌ I could not post it in <#${entry.channelId}>. Check my permissions there, then try again.`));
+      }
+      postedUrl = sent.url;
+    }
+
+    delete pendingConfessions[id];
+    savePending();
+
+    const embed = EmbedBuilder.from(interaction.message.embeds[0])
+      .setTitle(approve ? '✅ Confession approved' : '❌ Confession declined')
+      .setColor(approve ? 0x2ecc71 : 0xe74c3c)
+      .addFields({ name: approve ? 'Approved by' : 'Declined by', value: userLabel(interaction.user).slice(0, 1024) });
+    if (postedUrl) embed.addFields({ name: 'Posted confession', value: `[Jump to message](${postedUrl})` });
+    await interaction.editReply({ embeds: [embed], components: [] });
+
+    // The mod log gets the decision but NOT the author, so confessions stay anonymous outside the review thread
+    logMod(
+      interaction.guild,
+      interaction.user,
+      approve ? 'Confession approved' : 'Confession declined',
+      approve ? `Confession \`${id}\` was approved and posted in <#${entry.channelId}>.` : `Confession \`${id}\` was declined.`,
+      approve ? 0x2ecc71 : 0xe74c3c
+    );
+  } catch (err) {
+    console.error('❌ Confession review failed:', err);
+    interaction.followUp(hidden('❌ Something went wrong while reviewing this confession.')).catch(() => {});
+  } finally {
+    reviewingConfessions.delete(id);
+  }
+}
+
 // ---------- Prefix (!) commands ----------
 client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot) return;
@@ -2267,24 +2397,23 @@ client.on(Events.MessageCreate, async (message) => {
       return message.reply('❌ I need the **Manage Messages** permission to keep confessions anonymous.');
     }
 
-    // Delete the original first, then post. The author is only recorded if the confess log is on.
+    const problem = await confessSubmitError(message.guild, message.author.id);
+    if (problem) return message.reply(problem);
+
+    // Delete the original first so nobody sees who wrote it, then send it to the admins for review
     try {
       await message.delete();
     } catch (err) {
       console.error('❌ Confess delete failed:', err);
-      return message.reply('❌ I could not delete your message, so nothing was posted.');
+      return message.reply('❌ I could not delete your message, so nothing was sent.');
     }
 
-    const sent = await message.channel
-      .send({
-        embeds: [buildConfessionEmbed(text)],
-        allowedMentions: { parse: [] } // no @everyone / @here pings from a confession
-      })
-      .catch((err) => {
-        console.error('❌ Confession post failed:', err);
-        return null;
-      });
-    if (sent) await logConfession(message.guild, message.author, message.channel, sent, text);
+    const result = await submitConfession(message.guild, message.author, message.channel, text);
+    // No @mention of the author on purpose: that would reveal who confessed. The notice removes itself.
+    const notice = await message.channel
+      .send(result.error ?? '📨 A confession was sent to the admins for review.')
+      .catch(() => null);
+    if (notice) setTimeout(() => notice.delete().catch(() => {}), 8000);
     return;
   }
 
