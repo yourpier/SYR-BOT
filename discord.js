@@ -17,6 +17,7 @@ const {
   ButtonStyle,
   ComponentType,
   AuditLogEvent,
+  Partials,
   ThreadAutoArchiveDuration
 } = require('discord.js');
 const { createCanvas, loadImage } = require('@napi-rs/canvas'); // npm install @napi-rs/canvas
@@ -44,7 +45,9 @@ const client = new Client({
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
     GatewayIntentBits.GuildModeration // lets the mod log see bans, kicks and timeouts (not a privileged intent)
-  ]
+  ],
+  // Lets message delete/edit events fire even for messages sent before the bot started
+  partials: [Partials.Message, Partials.Channel]
 });
 
 // ---------- Ranking storage (saved to ranks.json) ----------
@@ -508,6 +511,7 @@ const LOG_KINDS = {
       '🛡️ **Mod log**\n' +
       'Moderator actions are logged here: the bot\'s admin commands, honeypot kicks, and bans, kicks, ' +
       'timeouts and deleted messages done in Discord (needs the **View Audit Log** permission).\n' +
+      'Also logged: messages members delete themselves, edited messages, and messages deleted by moderators.\n' +
       'Only people added to this thread and members with **Manage Threads** (like admins) can see it.'
   }
 };
@@ -706,14 +710,6 @@ function describeAuditEntry(entry) {
       }
       return { action: 'Timeout removed', details: `${who}${reason}`, color: 0x2ecc71 };
     }
-    case AuditLogEvent.MessageDelete: {
-      const where = entry.extra?.channel?.id ? ` in <#${entry.extra.channel.id}>` : '';
-      return {
-        action: 'Messages deleted',
-        details: `${entry.extra?.count ?? 1} message(s) by ${who}${where}`,
-        color: 0x95a5a6
-      };
-    }
     case AuditLogEvent.MessageBulkDelete:
       return {
         action: 'Bulk delete',
@@ -740,6 +736,129 @@ client.on(Events.GuildAuditLogEntryCreate, async (entry, guild) => {
     await logMod(guild, moderator, info.action, info.details, info.color);
   } catch (err) {
     console.error('❌ Audit log entry failed:', err);
+  }
+});
+
+// ---------- Message delete / edit logging ----------
+// Discord does not create an audit log entry when someone deletes their OWN message, so:
+//   no matching audit entry  -> the author deleted it themselves
+//   matching audit entry     -> a moderator deleted it (the entry says who)
+// Audit entries for deleted messages are merged by Discord (same mod, same channel, same author -> one entry whose
+// count goes up), so we remember the last count we saw per entry to know when a NEW deletion happened.
+const seenDeleteCounts = new Map(); // auditEntryId -> last count seen
+
+function isLogThread(guild, channelId) {
+  const cfg = logConfig[guild.id];
+  return !!cfg && Object.values(cfg).some((c) => c?.threadId === channelId);
+}
+
+function clip(text, max = 1000) {
+  const t = String(text ?? '');
+  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
+}
+
+async function logMessageEvent(guild, { title, color, description, fields }) {
+  try {
+    const thread = await getLogThread(guild, 'mod');
+    if (!thread) return;
+    const embed = new EmbedBuilder()
+      .setTitle(title)
+      .setColor(color)
+      .setDescription(description?.slice(0, 4000) || '—')
+      .addFields(fields.map((f) => ({ ...f, value: String(f.value || '—').slice(0, 1024) })))
+      .setTimestamp();
+    await thread.send({ embeds: [embed], allowedMentions: { parse: [] } });
+  } catch (err) {
+    console.error('❌ Message log failed:', err);
+  }
+}
+
+// Looks for a NEW audit log deletion of one of this author's messages in this channel.
+// Returns the audit entry, or null if nobody else deleted it (= the author did).
+async function findMessageDeleter(guild, authorId, channelId) {
+  const me = guild.members.me ?? (await guild.members.fetchMe().catch(() => null));
+  if (!me?.permissions.has(PermissionsBitField.Flags.ViewAuditLog)) return null;
+
+  const logs = await guild.fetchAuditLogs({ type: AuditLogEvent.MessageDelete, limit: 8 }).catch(() => null);
+  if (!logs) return null;
+
+  for (const entry of logs.entries.values()) {
+    if (entry.extra?.channel?.id !== channelId) continue;
+    if (authorId && entry.target?.id !== authorId) continue;
+
+    const count = entry.extra?.count ?? 1;
+    const prev = seenDeleteCounts.get(entry.id);
+    const isNew = prev === undefined ? Date.now() - entry.createdTimestamp < 15000 : count > prev;
+    if (!isNew) continue;
+
+    seenDeleteCounts.set(entry.id, count);
+    if (seenDeleteCounts.size > 200) seenDeleteCounts.delete(seenDeleteCounts.keys().next().value);
+    return entry;
+  }
+  return null;
+}
+
+client.on(Events.MessageDelete, async (message) => {
+  try {
+    const guild = message.guild;
+    if (!guild || !logConfig[guild.id]?.mod) return;
+    if (isLogThread(guild, message.channelId)) return;
+    if (message.author?.bot) return; // bots (including this one) are not logged
+
+    // Give Discord a moment to write the audit log entry
+    await new Promise((r) => setTimeout(r, 1500));
+
+    const entry = await findMessageDeleter(guild, message.author?.id, message.channelId);
+    if (entry?.executorId === client.user?.id) return; // the bot deleted it itself (commands, honeypot, confessions)
+
+    const author = message.author ?? entry?.target ?? null;
+    const byMod = entry && entry.executorId !== author?.id;
+    const files = [...(message.attachments?.values?.() ?? [])].map((a) => a.name).join(', ');
+    const content = message.content ? clip(message.content, 1500) : message.partial ? '*(unknown: the message was not cached)*' : '*(no text)*';
+
+    const fields = [
+      { name: 'Author', value: author ? userLabel(author) : 'unknown (message was not cached)' },
+      { name: 'Channel', value: `<#${message.channelId}>`, inline: true }
+    ];
+    if (byMod) fields.push({ name: 'Deleted by', value: userLabel(entry.executor ?? { id: entry.executorId }) });
+    if (files) fields.push({ name: 'Attachments', value: clip(files, 1000) });
+
+    await logMessageEvent(guild, {
+      title: byMod ? '🗑️ Message deleted by a moderator' : '🗑️ Message deleted by its author',
+      color: byMod ? 0xe74c3c : 0x95a5a6,
+      description: content,
+      fields
+    });
+  } catch (err) {
+    console.error('❌ Message delete log failed:', err);
+  }
+});
+
+client.on(Events.MessageUpdate, async (oldMessage, newMessage) => {
+  try {
+    const guild = newMessage.guild;
+    if (!guild || !logConfig[guild.id]?.mod) return;
+    if (isLogThread(guild, newMessage.channelId)) return;
+
+    if (newMessage.partial) newMessage = await newMessage.fetch().catch(() => newMessage);
+    if (newMessage.author?.bot) return;
+
+    const before = oldMessage.content; // null when the old message was not cached
+    const after = newMessage.content;
+    if (after == null || before === after) return; // embed/link previews also trigger this event
+
+    await logMessageEvent(guild, {
+      title: '✏️ Message edited',
+      color: 0x3498db,
+      description: `**Before:**\n${before == null ? '*(unknown: the message was not cached)*' : clip(before || '*(no text)*', 1800)}\n\n**After:**\n${clip(after || '*(no text)*', 1800)}`,
+      fields: [
+        { name: 'Author', value: newMessage.author ? userLabel(newMessage.author) : 'unknown' },
+        { name: 'Channel', value: `<#${newMessage.channelId}>`, inline: true },
+        { name: 'Message', value: `[Jump to message](${newMessage.url})`, inline: true }
+      ]
+    });
+  } catch (err) {
+    console.error('❌ Message edit log failed:', err);
   }
 });
 
