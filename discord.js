@@ -3164,7 +3164,7 @@ function buildFamilyNode(guildId, id, depth, seen, budget) {
   return node;
 }
 
-// ---- Family tree image: clean white background, profile pictures and names ----
+// ---- Family tree image: soft pink background, profile pictures and names ----
 const TREE = {
   avatar: 96, // profile picture diameter
   slot: 150, // width reserved for one person (picture + name)
@@ -3175,6 +3175,7 @@ const TREE = {
   header: 110
 };
 const TREE_FONT = 'sans-serif';
+const TREE_BG = '#fbe9ee'; // soft blush pink background (change this color to restyle the tree)
 
 function treeNodeWidth(n) {
   return n.spouseId ? TREE.slot * 2 + TREE.coupleGap : TREE.slot;
@@ -3227,7 +3228,7 @@ function drawPerson(ctx, cx, top, person, highlight) {
   // soft ring (blue for the member the tree was opened for)
   ctx.beginPath();
   ctx.arc(cx, cy, r + 4, 0, Math.PI * 2);
-  ctx.fillStyle = highlight ? '#4f8cff' : '#e3e6ea';
+  ctx.fillStyle = highlight ? '#d9467a' : '#ffffff';
   ctx.fill();
 
   ctx.save();
@@ -3238,7 +3239,7 @@ function drawPerson(ctx, cx, top, person, highlight) {
   if (person.avatar) {
     ctx.drawImage(person.avatar, cx - r, top, TREE.avatar, TREE.avatar);
   } else {
-    ctx.fillStyle = '#c9ced6';
+    ctx.fillStyle = '#d9a3b4';
     ctx.fillRect(cx - r, top, TREE.avatar, TREE.avatar);
     ctx.fillStyle = '#ffffff';
     ctx.font = `bold 40px ${TREE_FONT}`;
@@ -3248,7 +3249,7 @@ function drawPerson(ctx, cx, top, person, highlight) {
   }
   ctx.restore();
 
-  ctx.fillStyle = '#1f2328';
+  ctx.fillStyle = '#4a2433';
   ctx.font = `bold 20px ${TREE_FONT}`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'alphabetic';
@@ -3307,16 +3308,16 @@ async function buildFamilyTreePayload(guild, user) {
 
   const canvas = createCanvas(W, H);
   const ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#ffffff'; // clean white background
+  ctx.fillStyle = TREE_BG; // soft romantic pink background
   ctx.fillRect(0, 0, W, H);
 
   // title
-  ctx.fillStyle = '#1f2328';
+  ctx.fillStyle = '#4a2433';
   ctx.font = `bold 38px ${TREE_FONT}`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'alphabetic';
   ctx.fillText(fitText(ctx, `${ownerName}'s Family Tree`, W - 80), W / 2, 62);
-  ctx.strokeStyle = '#e3e6ea';
+  ctx.strokeStyle = '#e9b8c6';
   ctx.lineWidth = 2;
   ctx.beginPath();
   ctx.moveTo(W / 2 - 60, 84);
@@ -3324,7 +3325,7 @@ async function buildFamilyTreePayload(guild, user) {
   ctx.stroke();
 
   // lines first, so the pictures are drawn on top
-  const line = '#b8bec7';
+  const line = '#d9a3b4';
   ctx.strokeStyle = line;
   ctx.lineWidth = 3;
   ctx.lineCap = 'round';
@@ -3365,9 +3366,9 @@ async function buildFamilyTreePayload(guild, user) {
       const my = n.y + TREE.avatar / 2;
       ctx.beginPath();
       ctx.arc(n.x, my, 15, 0, Math.PI * 2);
-      ctx.fillStyle = '#ffffff';
+      ctx.fillStyle = TREE_BG;
       ctx.fill();
-      drawHeart(ctx, n.x, my, 22, '#ff5c8a');
+      drawHeart(ctx, n.x, my, 22, '#e0527d');
     } else {
       drawPerson(ctx, n.x, n.y, people.get(n.id), n.id === user.id);
     }
@@ -3376,7 +3377,7 @@ async function buildFamilyTreePayload(guild, user) {
   drawNode(root);
 
   if (budget.cut) {
-    ctx.fillStyle = '#8b929b';
+    ctx.fillStyle = '#a57585';
     ctx.font = `18px ${TREE_FONT}`;
     ctx.textAlign = 'right';
     ctx.fillText('… and more', W - 30, H - 20);
