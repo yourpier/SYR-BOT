@@ -1803,9 +1803,13 @@ const HELP_PAGES = [
     color: 0xff69b4,
     lines: [
       '`/ship user [other]` — Ships two members and shows their **partner rate**. Leave out the second member to ship with yourself. Use the **Partner / Friendship** buttons to switch to the friendship rate. The same pair always gets the same result. Prefix version: `` `ship @user [@user2] ``',
-      '`/marry user` — Proposes to someone. They have 2 minutes to press **Yes!** or **No...**. You can only be married to one person. Prefix version: `` `marry @user ``',
-      '`/divorce` — Ends your marriage. Prefix version: `` `divorce ``',
-      '`/marriage [user]` — Shows who someone is married to and since when. Prefix version: `` `marriage [@user] ``'
+      '`/randomship [user]` — Ships two random members, or one member you pick with a random one. Prefix version: `` `randomship [@user] ``',
+      '`/marry user` — Proposes to someone. They have 2 minutes to press **Yes!** or **No...**. You can only be married to one person, and married couples automatically share one family. Prefix version: `` `marry @user ``',
+      '`/divorce` — Asks your partner for a divorce. The marriage only ends if **they agree**. Prefix version: `` `divorce ``',
+      '`/marriage [user]` — Shows who someone is married to and since when. Prefix version: `` `marriage [@user] ``',
+      '`/family tree [user]` — Shows a family tree. Prefix version: `` `family [@user] ``',
+      '`/family addchild user` / `/family addparent user` — Adds a child or parent. They must accept, a child has at most 2 parents, and a parent\'s spouse becomes a parent too. Prefix version: `` `family addchild @user `` / `` `family addparent @user ``',
+      '`/family remove user` — Removes a parent or child from your family. Prefix version: `` `family remove @user ``'
     ]
   },
   {
@@ -1900,10 +1904,38 @@ const slashCommands = [
     .addUserOption((o) => o.setName('user').setDescription('First member').setRequired(true))
     .addUserOption((o) => o.setName('other').setDescription('Second member (leave empty to ship with yourself)')),
   new SlashCommandBuilder()
+    .setName('randomship')
+    .setDescription('Ship two random members 🎲')
+    .addUserOption((o) => o.setName('user').setDescription('Ship this member with a random one (leave empty for two random members)')),
+  new SlashCommandBuilder()
+    .setName('family')
+    .setDescription('Your family tree 🌳')
+    .addSubcommand((sub) =>
+      sub.setName('tree').setDescription('Show a family tree').addUserOption((o) => o.setName('user').setDescription('Member to show (default: you)'))
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('addchild')
+        .setDescription('Add someone as your child (they must accept)')
+        .addUserOption((o) => o.setName('user').setDescription('Your new child').setRequired(true))
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('addparent')
+        .setDescription('Add someone as your parent (they must accept)')
+        .addUserOption((o) => o.setName('user').setDescription('Your new parent').setRequired(true))
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('remove')
+        .setDescription('Remove a parent or child from your family')
+        .addUserOption((o) => o.setName('user').setDescription('The parent or child to remove').setRequired(true))
+    ),
+  new SlashCommandBuilder()
     .setName('marry')
     .setDescription('Propose to someone 💍')
     .addUserOption((o) => o.setName('user').setDescription('Who do you want to marry?').setRequired(true)),
-  new SlashCommandBuilder().setName('divorce').setDescription('End your marriage 💔'),
+  new SlashCommandBuilder().setName('divorce').setDescription('Ask for a divorce (your partner has to agree) 💔'),
   new SlashCommandBuilder()
     .setName('marriage')
     .setDescription('See who someone is married to')
@@ -2177,9 +2209,53 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
 
       case 'divorce': {
-        const result = buildDivorcePayload(interaction.guild, interaction.user);
-        if (result.error) return interaction.reply(hidden(result.error));
-        return interaction.reply(result);
+        const problem = divorceError(interaction.guild, interaction.user);
+        if (problem) return interaction.reply(hidden(problem));
+        return startDivorce(
+          async (payload) => {
+            await interaction.reply(payload);
+            return interaction.fetchReply();
+          },
+          interaction.guild,
+          interaction.user
+        );
+      }
+
+      case 'randomship': {
+        await interaction.deferReply();
+        const result = await buildRandomShipPayload(interaction.guild, interaction.options.getUser('user')?.id);
+        if (result.error) return interaction.editReply(result.error);
+        return interaction.editReply(result);
+      }
+
+      case 'family': {
+        const sub = interaction.options.getSubcommand();
+        const target = interaction.options.getUser('user');
+
+        if (sub === 'tree') {
+          await interaction.deferReply();
+          const embed = await buildFamilyTreeEmbed(interaction.guild, target ?? interaction.user);
+          return interaction.editReply({ embeds: [embed] });
+        }
+        if (sub === 'remove') {
+          const result = removeFamilyLink(interaction.guild.id, interaction.user.id, target.id);
+          if (result.error) return interaction.reply(hidden(result.error));
+          return interaction.reply({ embeds: [result.embed], allowedMentions: { parse: [] } });
+        }
+
+        const role = sub === 'addchild' ? 'child' : 'parent';
+        const problem = familyRequestError(interaction.guild, interaction.user, target, role);
+        if (problem) return interaction.reply(hidden(problem));
+        return startFamilyRequest(
+          async (payload) => {
+            await interaction.reply(payload);
+            return interaction.fetchReply();
+          },
+          interaction.guild,
+          interaction.user,
+          target,
+          role
+        );
       }
 
       case 'marriage': {
@@ -2545,6 +2621,7 @@ function createMarriage(guildId, idA, idB) {
   guildMarriages[idA] = { partnerId: idB, since };
   guildMarriages[idB] = { partnerId: idA, since };
   saveMarriages();
+  mergeFamiliesOnMarriage(guildId, idA, idB); // married couples are automatically in the same family
 }
 
 // Returns the marriage that was ended, or null if the person was not married
@@ -2568,10 +2645,15 @@ async function getDisplayName(guild, userId) {
 
 // ----- Ship -----
 // The percentage comes from the two IDs, so the same pair always gets the same result (and A+B = B+A).
+// SHIP_LUCK pushes the results up: 1 = totally fair (average 50%), lower = higher percentages more often.
+// At 0.6 about 45% of pairs score 70%+ and only about 1 in 10 scores under 25%.
+const SHIP_LUCK = 0.6;
+
 function shipPercent(idA, idB, type) {
   const [x, y] = [idA, idB].sort();
   const hash = crypto.createHash('sha256').update(`${x}:${y}:${type}`).digest();
-  return hash.readUInt32BE(0) % 101;
+  const roll = hash.readUInt32BE(0) / 4294967296; // 0 to just under 1
+  return Math.round(Math.pow(roll, SHIP_LUCK) * 100);
 }
 
 // First half of one name + second half of the other
@@ -2654,6 +2736,14 @@ const activeProposals = new Set(); // user IDs with a proposal waiting for an an
 function proposalError(guild, proposer, target) {
   if (target.id === proposer.id) return '💀 You cannot marry yourself... nice try though.';
   if (target.bot) return '🤖 Bots cannot get married, they are already committed to their code.';
+
+  if (isAncestor(guild.id, proposer.id, target.id) || isAncestor(guild.id, target.id, proposer.id)) {
+    return '😬 That is your own parent or child! You cannot marry them.';
+  }
+  const proposerParents = getParents(guild.id, proposer.id);
+  if (getParents(guild.id, target.id).some((id) => proposerParents.includes(id))) {
+    return '😬 That is your sibling! You cannot marry them.';
+  }
 
   const mine = getMarriage(guild.id, proposer.id);
   if (mine) return `😳 You are already married to <@${mine.partnerId}>! Use \`/divorce\` first.`;
@@ -2752,16 +2842,6 @@ async function runProposal(send, guild, proposer, target) {
   });
 }
 
-function buildDivorcePayload(guild, user) {
-  const ended = endMarriage(guild.id, user.id);
-  if (!ended) return { error: '❌ You are not married to anyone.' };
-  const embed = new EmbedBuilder()
-    .setTitle('💔 Divorced')
-    .setColor(0x7f8c8d)
-    .setDescription(`<@${user.id}> and <@${ended.partnerId}> are no longer married. Time to heal. 🫂`);
-  return { embeds: [embed], allowedMentions: { parse: [] } };
-}
-
 function buildMarriageEmbed(guild, user) {
   const marriage = getMarriage(guild.id, user.id);
   if (!marriage) {
@@ -2775,6 +2855,314 @@ function buildMarriageEmbed(guild, user) {
     .setTitle('💞 Married')
     .setColor(0xff69b4)
     .setDescription(`<@${user.id}> 💍 <@${marriage.partnerId}>\n\nTogether since <t:${unix}:D> (<t:${unix}:R>)`);
+}
+
+// ----- Generic "the other person must say yes" buttons (used for divorce and family requests) -----
+// send(payload) must post the message and resolve to it. onYes() runs when the answerer agrees and returns an embed.
+async function runConsent(send, o) {
+  const lockIds = o.lockIds ?? [];
+  lockIds.forEach((id) => activeProposals.add(id));
+  const unlock = () => lockIds.forEach((id) => activeProposals.delete(id));
+
+  const embed = new EmbedBuilder()
+    .setTitle(o.title)
+    .setColor(o.color)
+    .setDescription(o.description)
+    .setFooter({ text: 'This request expires in 2 minutes' });
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('cs:yes').setLabel(o.yesLabel).setEmoji(o.yesEmoji).setStyle(o.yesStyle ?? ButtonStyle.Success),
+    new ButtonBuilder().setCustomId('cs:no').setLabel(o.noLabel).setEmoji(o.noEmoji).setStyle(o.noStyle ?? ButtonStyle.Danger)
+  );
+
+  let msg;
+  try {
+    msg = await send({
+      content: `<@${o.answererId}>`,
+      embeds: [embed],
+      components: [row],
+      allowedMentions: { users: [o.answererId] }
+    });
+  } catch (err) {
+    unlock();
+    throw err;
+  }
+
+  const collector = msg.createMessageComponentCollector({ componentType: ComponentType.Button, time: 2 * 60 * 1000 });
+
+  collector.on('collect', async (i) => {
+    try {
+      if (i.user.id !== o.answererId) {
+        return await i.reply(hidden(`❌ Only <@${o.answererId}> can answer this.`));
+      }
+      collector.stop('answered');
+      const result = i.customId === 'cs:yes' ? await o.onYes() : o.noEmbed;
+      await i.update({ content: '', embeds: [result], components: [], allowedMentions: { parse: [] } });
+    } catch (err) {
+      console.error('❌ Consent button failed:', err);
+    }
+  });
+
+  collector.on('end', (_collected, reason) => {
+    unlock();
+    if (reason === 'time') {
+      const expired = new EmbedBuilder().setTitle('⌛ Request expired').setColor(0x95a5a6).setDescription(o.expiredText);
+      msg.edit({ content: '', embeds: [expired], components: [], allowedMentions: { parse: [] } }).catch(() => {});
+    }
+  });
+}
+
+const simpleEmbed = (title, color, description) => new EmbedBuilder().setTitle(title).setColor(color).setDescription(description);
+
+// ----- Divorce (the partner has to agree) -----
+// Returns an error text if the user cannot ask for a divorce right now, otherwise null
+function divorceError(guild, user) {
+  const marriage = getMarriage(guild.id, user.id);
+  if (!marriage) return '❌ You are not married to anyone.';
+  if (activeProposals.has(user.id) || activeProposals.has(marriage.partnerId)) {
+    return '⏳ There is already a request waiting for an answer. Give it a moment!';
+  }
+  return null;
+}
+
+function startDivorce(send, guild, user) {
+  const partnerId = getMarriage(guild.id, user.id).partnerId;
+  return runConsent(send, {
+    answererId: partnerId,
+    lockIds: [user.id, partnerId],
+    title: '💔 Divorce request',
+    color: 0x7f8c8d,
+    description: `<@${user.id}> wants a divorce from <@${partnerId}>.\n\n**<@${partnerId}>, do you agree?** The marriage only ends if you say yes.`,
+    yesLabel: 'Agree to divorce',
+    yesEmoji: '💔',
+    yesStyle: ButtonStyle.Secondary,
+    noLabel: 'Stay together',
+    noEmoji: '💞',
+    noStyle: ButtonStyle.Success,
+    expiredText: `<@${partnerId}> never answered, so <@${user.id}> and <@${partnerId}> are still married.`,
+    noEmbed: simpleEmbed('💞 Still together', 0xff69b4, `<@${partnerId}> chose to stay together. <@${user.id}> and <@${partnerId}> are still married!`),
+    onYes: async () => {
+      const now = getMarriage(guild.id, user.id);
+      if (!now || now.partnerId !== partnerId) return simpleEmbed('ℹ️ Already single', 0x95a5a6, 'This marriage already ended.');
+      endMarriage(guild.id, user.id);
+      return simpleEmbed('💔 Divorced', 0x7f8c8d, `<@${user.id}> and <@${partnerId}> are no longer married. Time to heal. 🫂`);
+    }
+  });
+}
+
+// ----- Family tree -----
+const FAMILIES_FILE = path.join(__dirname, 'families.json');
+
+function loadFamilies() {
+  try {
+    return JSON.parse(fs.readFileSync(FAMILIES_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+// Structure: { [guildId]: { [childId]: [parentId, parentId] } }  (a child has at most 2 parents)
+const families = loadFamilies();
+
+function saveFamilies() {
+  fs.writeFileSync(FAMILIES_FILE, JSON.stringify(families, null, 2));
+}
+
+const getParents = (guildId, id) => families[guildId]?.[id] ?? [];
+const getChildren = (guildId, id) => Object.keys(families[guildId] ?? {}).filter((child) => families[guildId][child].includes(id));
+const getSpouseId = (guildId, id) => getMarriage(guildId, id)?.partnerId ?? null;
+
+// Is `ancestorId` a parent, grandparent, ... of `descendantId`?
+function isAncestor(guildId, ancestorId, descendantId) {
+  const seen = new Set();
+  const queue = [...getParents(guildId, descendantId)];
+  while (queue.length) {
+    const id = queue.shift();
+    if (id === ancestorId) return true;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    queue.push(...getParents(guildId, id));
+  }
+  return false;
+}
+
+// When two people marry they join the same family: each one's children become the other's children too.
+function mergeFamiliesOnMarriage(guildId, idA, idB) {
+  const guildFamilies = families[guildId];
+  if (!guildFamilies) return;
+  for (const [from, to] of [[idA, idB], [idB, idA]]) {
+    for (const child of getChildren(guildId, from)) {
+      const parents = guildFamilies[child];
+      if (child !== to && !parents.includes(to) && parents.length < 2) parents.push(to);
+    }
+  }
+  saveFamilies();
+}
+
+// The parents that would be added: the chosen parent plus their spouse (married couples are one family)
+function parentsToAdd(guildId, parentId, childId) {
+  const spouseId = getSpouseId(guildId, parentId);
+  return spouseId && spouseId !== childId ? [parentId, spouseId] : [parentId];
+}
+
+// Returns an error text if this parent/child link is not allowed, otherwise null
+function familyError(guildId, parentId, childId) {
+  if (parentId === childId) return '💀 You cannot be your own family member.';
+  if (getSpouseId(guildId, parentId) === childId) return '😬 That is your spouse! Married partners are already in the same family.';
+  if (getParents(guildId, childId).includes(parentId)) return '👪 They are already family.';
+  if (isAncestor(guildId, childId, parentId)) return '🌀 That would make someone their own ancestor. Families cannot loop!';
+
+  const toAdd = parentsToAdd(guildId, parentId, childId);
+  if (toAdd.some((id) => id !== parentId && isAncestor(guildId, childId, id))) {
+    return '🌀 That would make someone their own ancestor. Families cannot loop!';
+  }
+  const parents = new Set([...getParents(guildId, childId), ...toAdd]);
+  if (parents.size > 2) return `👪 <@${childId}> would end up with more than 2 parents. Use \`/family remove\` first.`;
+  return null;
+}
+
+// role 'child': target becomes the actor's child. role 'parent': target becomes the actor's parent.
+function familyRequestError(guild, actor, target, role) {
+  if (target.bot) return '🤖 Bots do not have families, they have source code.';
+  if (target.id === actor.id) return '💀 You cannot be your own family member.';
+  return role === 'child' ? familyError(guild.id, actor.id, target.id) : familyError(guild.id, target.id, actor.id);
+}
+
+function startFamilyRequest(send, guild, actor, target, role) {
+  const parentId = role === 'child' ? actor.id : target.id;
+  const childId = role === 'child' ? target.id : actor.id;
+  const toAdd = parentsToAdd(guild.id, parentId, childId);
+  const spouseNote = toAdd.length > 1 ? `\n💍 <@${toAdd[1]}> is married to <@${parentId}>, so they become a parent too.` : '';
+
+  return runConsent(send, {
+    answererId: target.id,
+    title: role === 'child' ? '👶 Family request' : '👨‍👩‍👧 Family request',
+    color: 0x2ecc71,
+    description:
+      role === 'child'
+        ? `<@${actor.id}> wants to add <@${target.id}> as their **child**.${spouseNote}\n\n**<@${target.id}>, do you accept?**`
+        : `<@${actor.id}> wants to add <@${target.id}> as their **parent**.${spouseNote}\n\n**<@${target.id}>, do you accept?**`,
+    yesLabel: 'Accept',
+    yesEmoji: '💚',
+    noLabel: 'Decline',
+    noEmoji: '✖️',
+    expiredText: `<@${target.id}> never answered <@${actor.id}>.`,
+    noEmbed: simpleEmbed('✖️ Request declined', 0xe74c3c, `<@${target.id}> declined the family request from <@${actor.id}>.`),
+    onYes: async () => {
+      const problem = familyError(guild.id, parentId, childId);
+      if (problem) return simpleEmbed('ℹ️ Could not add', 0x95a5a6, problem);
+      const guildFamilies = (families[guild.id] ??= {});
+      guildFamilies[childId] = [...new Set([...getParents(guild.id, childId), ...parentsToAdd(guild.id, parentId, childId)])];
+      saveFamilies();
+      const who = parentsToAdd(guild.id, parentId, childId).map((id) => `<@${id}>`).join(' & ');
+      return simpleEmbed('👨‍👩‍👧 The family grows!', 0x2ecc71, `${who} ${toAdd.length > 1 ? 'are' : 'is'} now ${toAdd.length > 1 ? 'the parents' : 'the parent'} of <@${childId}>. 🎉\nSee it with \`/family tree\`.`);
+    }
+  });
+}
+
+// Removes a parent/child link between two people (either one can do it). Returns { embed } or { error }.
+function removeFamilyLink(guildId, actorId, targetId) {
+  let parentId;
+  let childId;
+  if (getParents(guildId, targetId).includes(actorId)) [parentId, childId] = [actorId, targetId];
+  else if (getParents(guildId, actorId).includes(targetId)) [parentId, childId] = [targetId, actorId];
+  else return { error: '❌ You and that member are not parent and child.' };
+
+  families[guildId][childId] = families[guildId][childId].filter((id) => id !== parentId);
+  if (families[guildId][childId].length === 0) delete families[guildId][childId];
+  saveFamilies();
+  return { embed: simpleEmbed('✂️ Family link removed', 0x95a5a6, `<@${parentId}> is no longer the parent of <@${childId}>.`) };
+}
+
+// Builds the tree starting from `id`, listing children (and their spouses) below it
+function buildFamilyNode(guildId, id, depth, seen, budget) {
+  seen.add(id);
+  const spouseId = getSpouseId(guildId, id);
+  if (spouseId) seen.add(spouseId);
+  const node = { id, spouseId, children: [] };
+  if (depth >= 5) return node;
+
+  const kids = new Set([...getChildren(guildId, id), ...(spouseId ? getChildren(guildId, spouseId) : [])]);
+  for (const kid of kids) {
+    if (seen.has(kid)) continue;
+    if (budget.left <= 0) {
+      budget.cut = true;
+      break;
+    }
+    budget.left--;
+    node.children.push(buildFamilyNode(guildId, kid, depth + 1, seen, budget));
+  }
+  return node;
+}
+
+async function buildFamilyTreeEmbed(guild, user) {
+  const gid = guild.id;
+
+  // Climb up to 3 generations to find the top of this person's family (a married-in partner follows their spouse's side)
+  let rootId = user.id;
+  for (let i = 0; i < 3; i++) {
+    const spouseId = getSpouseId(gid, rootId);
+    const up = getParents(gid, rootId)[0] ?? (spouseId ? getParents(gid, spouseId)[0] : undefined);
+    if (!up) break;
+    rootId = up;
+  }
+
+  const budget = { left: 30, cut: false };
+  const root = buildFamilyNode(gid, rootId, 0, new Set(), budget);
+
+  const ids = new Set();
+  const collect = (n) => {
+    ids.add(n.id);
+    if (n.spouseId) ids.add(n.spouseId);
+    n.children.forEach(collect);
+  };
+  collect(root);
+
+  const names = new Map();
+  await Promise.all([...ids].map(async (id) => names.set(id, (await getDisplayName(guild, id)).replace(/`/g, "'").slice(0, 20))));
+
+  const label = (n) => {
+    const mark = (id) => `${names.get(id)}${id === user.id ? ' ⭐' : ''}`;
+    return n.spouseId ? `${mark(n.id)} 💍 ${mark(n.spouseId)}` : mark(n.id);
+  };
+  const lines = [label(root)];
+  const draw = (children, prefix) =>
+    children.forEach((child, i) => {
+      const last = i === children.length - 1;
+      lines.push(`${prefix}${last ? '└─ ' : '├─ '}${label(child)}`);
+      draw(child.children, prefix + (last ? '   ' : '│  '));
+    });
+  draw(root.children, '');
+  if (budget.cut) lines.push('… and more');
+
+  const alone = root.children.length === 0 && !root.spouseId && rootId === user.id;
+  const name = names.get(user.id);
+  return new EmbedBuilder()
+    .setTitle(`🌳 ${name}'s Family Tree`)
+    .setColor(0x2ecc71)
+    .setDescription(
+      alone
+        ? 'No family yet! Use `/family addchild`, `/family addparent` or `/marry` someone to start one. 💞'
+        : `\`\`\`\n${lines.join('\n')}\n\`\`\``
+    )
+    .setFooter({ text: '⭐ = you · 💍 = married · married couples share one family' });
+}
+
+// ----- Random ship -----
+// Only members the bot has seen (chatted since it started) can be picked, because the bot has no Server Members intent.
+function pickRandomMembers(guild, count, excludeIds = []) {
+  const pool = guild.members.cache.filter((m) => !m.user.bot && !excludeIds.includes(m.id)).map((m) => m.id);
+  if (pool.length < count) return null;
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [pool[i], pool[j]] = [pool[j], pool[i]];
+  }
+  return pool.slice(0, count);
+}
+
+async function buildRandomShipPayload(guild, userId) {
+  const ids = userId ? [userId, ...(pickRandomMembers(guild, 1, [userId]) ?? [])] : pickRandomMembers(guild, 2);
+  if (!ids || ids.length < 2) return { error: '😢 I have not seen enough members chatting yet. Try again after more people have talked!' };
+  return { content: '🎲 **Random ship!**', ...(await buildShipPayload(guild, ids[0], ids[1], 'p')) };
 }
 
 // ---------- Prefix (!) commands ----------
@@ -2912,9 +3300,41 @@ client.on(Events.MessageCreate, async (message) => {
 
   // !divorce
   if (command === '`divorce') {
-    const result = buildDivorcePayload(message.guild, message.author);
+    const problem = divorceError(message.guild, message.author);
+    if (problem) return message.reply(problem);
+    return startDivorce((payload) => message.reply(payload), message.guild, message.author);
+  }
+
+  // !randomship [@user]
+  if (command === '`randomship') {
+    const result = await buildRandomShipPayload(message.guild, message.mentions.users.first()?.id);
     if (result.error) return message.reply(result.error);
-    return message.reply(result);
+    return message.reply({ ...result, allowedMentions: { parse: [] } });
+  }
+
+  // !family [tree|addchild|addparent|remove] [@user]
+  if (command === '`family') {
+    const args = message.content.trim().split(/\s+/).slice(1);
+    const sub = args[0]?.toLowerCase();
+    const target = message.mentions.users.first();
+
+    if (!sub || sub === 'tree' || sub.startsWith('<@')) {
+      const embed = await buildFamilyTreeEmbed(message.guild, target ?? message.author);
+      return message.reply({ embeds: [embed], allowedMentions: { parse: [] } });
+    }
+    if (!['addchild', 'addparent', 'remove'].includes(sub) || !target) {
+      return message.reply('Usage: `` `family [tree] [@user] ``, `` `family addchild @user ``, `` `family addparent @user `` or `` `family remove @user ``');
+    }
+    if (sub === 'remove') {
+      const result = removeFamilyLink(message.guild.id, message.author.id, target.id);
+      if (result.error) return message.reply(result.error);
+      return message.reply({ embeds: [result.embed], allowedMentions: { parse: [] } });
+    }
+
+    const role = sub === 'addchild' ? 'child' : 'parent';
+    const problem = familyRequestError(message.guild, message.author, target, role);
+    if (problem) return message.reply({ content: problem, allowedMentions: { parse: [] } });
+    return startFamilyRequest((payload) => message.reply(payload), message.guild, message.author, target, role);
   }
 
   // !marriage [@user]
