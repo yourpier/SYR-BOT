@@ -105,23 +105,69 @@ function withPlaces(sorted) {
   });
 }
 
-// Returns an embed, or null if nobody is ranked yet
-function buildRanksEmbed(guildId) {
-  const all = withPlaces(Object.entries(getGuildRanks(guildId)).sort((a, b) => b[1] - a[1]));
-  if (all.length === 0) return null;
+// ---------- Ranking categories (by role) ----------
+// The ranking is split into two boards. A member is on the Hato board if they have the Hato role and on the
+// Ogarasu board if they have the Ogarasu role (a member with both roles is on both). Members with neither role,
+// or who left the server, are not shown. Each board has its own places (1, 1, 2 ...).
+const RANK_CATEGORIES = [
+  { key: 'hato', label: 'Hato', emoji: '🕊️', roleId: '1556132024840880188' },
+  { key: 'ogarasu', label: 'Ogarasu', emoji: '🐦‍⬛', roleId: '1575458366682038302' }
+];
 
-  // Top 10 places, plus anyone tied with the 10th member so nobody tied is cut off
-  const cutoff = all[Math.min(9, all.length - 1)][1];
-  const shown = all.filter(([, kills], i) => i < 10 || kills === cutoff).slice(0, 25);
+// The bot does not have the Server Members intent, so roles are fetched one member at a time.
+// Results are kept for a minute so the ranking does not call Discord for every member each time.
+const ROLE_CACHE_MS = 60 * 1000;
+const roleCache = new Map(); // "guildId:userId" -> { roleIds: Set | null, at }
+
+async function getRoleIds(guild, userId) {
+  const key = `${guild.id}:${userId}`;
+  const hit = roleCache.get(key);
+  if (hit && Date.now() - hit.at < ROLE_CACHE_MS) return hit.roleIds;
+
+  const member = await guild.members.fetch({ user: userId, force: true }).catch(() => null);
+  const roleIds = member ? new Set(member.roles.cache.keys()) : null; // null = no longer in the server
+  roleCache.set(key, { roleIds, at: Date.now() });
+  return roleIds;
+}
+
+// Returns { hato: [[userId, kills, place], ...], ogarasu: [...] }, each sorted highest first
+async function getCategorizedRanks(guild) {
+  const entries = Object.entries(getGuildRanks(guild.id));
+  const boards = Object.fromEntries(RANK_CATEGORIES.map((c) => [c.key, []]));
+
+  for (let i = 0; i < entries.length; i += 10) {
+    await Promise.all(
+      entries.slice(i, i + 10).map(async ([userId, kills]) => {
+        const roleIds = await getRoleIds(guild, userId);
+        if (!roleIds) return;
+        for (const c of RANK_CATEGORIES) if (roleIds.has(c.roleId)) boards[c.key].push([userId, kills]);
+      })
+    );
+  }
+
+  for (const c of RANK_CATEGORIES) {
+    boards[c.key] = withPlaces(boards[c.key].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])));
+  }
+  return boards;
+}
+
+// Returns an embed, or null if nobody is ranked yet
+async function buildRanksEmbed(guild) {
+  const boards = await getCategorizedRanks(guild);
+  if (RANK_CATEGORIES.every((c) => boards[c.key].length === 0)) return null;
 
   const medals = { 1: '🥇', 2: '🥈', 3: '🥉' };
-  const lines = shown.map(([userId, kills, place]) => `${medals[place] || `**${place}.**`} <@${userId}> — **${kills}** kills`);
+  const embed = new EmbedBuilder().setTitle('🏆 Ranking Standing').setColor(0xf1c40f).setFooter({ text: 'Top 10 by kills in each role' });
 
-  return new EmbedBuilder()
-    .setTitle('🏆 Ranking Standing')
-    .setDescription(lines.join('\n'))
-    .setColor(0xf1c40f)
-    .setFooter({ text: 'Top 10 by kills' });
+  for (const c of RANK_CATEGORIES) {
+    const board = boards[c.key];
+    // Top 10 members, plus anyone tied with the 10th so nobody tied is cut off
+    const cutoff = board.length ? board[Math.min(9, board.length - 1)][1] : 0;
+    const shown = board.filter(([, kills], i) => i < 10 || kills === cutoff).slice(0, 20);
+    const lines = shown.map(([userId, kills, place]) => `${medals[place] || `**${place}.**`} <@${userId}> — **${kills}** kills`);
+    embed.addFields({ name: `${c.emoji} ${c.label}`, value: lines.join('\n') || '*No one ranked yet*' });
+  }
+  return embed;
 }
 
 // ---------- Rank card (image for !ranks @user) ----------
@@ -139,14 +185,13 @@ const RANK_BG_FILES = [
 const RANK_BG_FOCUS_Y = 0.4;
 
 // Returns { rank, kills, total }. rank is null when the user has no kills yet.
-function getUserRank(guildId, userId) {
-  const sorted = withPlaces(Object.entries(getGuildRanks(guildId)).sort((a, b) => b[1] - a[1]));
-  const entry = sorted.find(([id]) => id === userId);
-  return {
-    rank: entry ? entry[2] : null, // tied members share the same rank
-    kills: entry ? entry[1] : 0,
-    total: sorted.length
-  };
+async function getUserRank(guild, userId) {
+  const boards = await getCategorizedRanks(guild);
+  for (const c of RANK_CATEGORIES) {
+    const entry = boards[c.key].find(([id]) => id === userId);
+    if (entry) return { rank: entry[2], kills: entry[1], total: boards[c.key].length, category: c }; // tied members share the rank
+  }
+  return { rank: null, kills: getGuildRanks(guild.id)[userId] || 0, total: 0, category: null };
 }
 
 async function loadAvatar(user) {
@@ -211,8 +256,8 @@ function fitText(ctx, text, maxWidth) {
 }
 
 // Builds the card image: background + profile picture + name + rank number + kills
-async function buildRankCard(guildId, user, displayName) {
-  const { rank, kills, total } = getUserRank(guildId, user.id);
+async function buildRankCard(guild, user, displayName) {
+  const { rank, kills, total, category } = await getUserRank(guild, user.id);
 
   const W = 800;
   const H = 280;
@@ -285,7 +330,11 @@ async function buildRankCard(guildId, user, displayName) {
 
   ctx.fillStyle = '#8f98a5';
   ctx.font = '18px sans-serif';
-  ctx.fillText(rank ? `out of ${total} ranked members` : 'Not ranked yet', colRank, 244);
+  ctx.fillText(
+    rank ? `out of ${total} ranked ${category.label} members` : kills > 0 ? 'No Hato or Ogarasu role' : 'Not ranked yet',
+    colRank,
+    244
+  );
 
   return new AttachmentBuilder(canvas.toBuffer('image/png'), { name: 'rank.png' });
 }
@@ -1714,8 +1763,8 @@ const HELP_PAGES = [
     emoji: '🏆',
     color: 0xf1c40f,
     lines: [
-      '`/ranks` — Shows the top 10 members by kills, highest first. Prefix version: `` `ranks` ``',
-      '`/ranks user` — Shows a rank card with that member\'s profile picture, kills and rank number. Prefix version: `` `ranks @user` ``'
+      '`/ranks` — Shows the top 10 members by kills for each role (Hato and Ogarasu), highest first. Members with the same kills share the same place. Prefix version: `` `ranks` ``',
+      '`/ranks user` — Shows a rank card with that member\'s profile picture, kills and rank number within their role. Prefix version: `` `ranks @user` ``'
     ]
   },
   {
@@ -1896,7 +1945,7 @@ const slashCommands = [
     ),
   new SlashCommandBuilder()
     .setName('ranks')
-    .setDescription('Shows the top 10 members by kills, or one member\'s rank card')
+    .setDescription('Shows the top 10 Hato and Ogarasu members by kills, or one member\'s rank card')
     .addUserOption((o) => o.setName('user').setDescription('Show this member\'s rank card instead')),
   new SlashCommandBuilder()
     .setName('akill')
@@ -2047,13 +2096,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
           if (target.bot) return interaction.reply(hidden('❌ Bots are not on the ranking.'));
           await interaction.deferReply();
           const member = interaction.options.getMember('user');
-          const card = await buildRankCard(interaction.guildId, target, member?.displayName ?? target.username);
+          const card = await buildRankCard(interaction.guild, target, member?.displayName ?? target.username);
           return interaction.editReply({ files: [card] });
         }
 
-        const embed = buildRanksEmbed(interaction.guildId);
-        if (!embed) return interaction.reply('No one is on the ranking yet.');
-        return interaction.reply({ embeds: [embed] });
+        await interaction.deferReply(); // looking up everyone's roles can take a few seconds
+        const embed = await buildRanksEmbed(interaction.guild);
+        if (!embed) return interaction.editReply('No one is on the ranking yet.');
+        return interaction.editReply({ embeds: [embed] });
       }
 
       case 'gcash': {
@@ -2489,7 +2539,7 @@ client.on(Events.MessageCreate, async (message) => {
       if (target.bot) return message.reply('❌ Bots are not on the ranking.');
       try {
         const member = message.mentions.members?.first();
-        const card = await buildRankCard(message.guild.id, target, member?.displayName ?? target.username);
+        const card = await buildRankCard(message.guild, target, member?.displayName ?? target.username);
         return message.reply({ files: [card] });
       } catch (err) {
         console.error('❌ Failed to build rank card:', err);
@@ -2497,7 +2547,7 @@ client.on(Events.MessageCreate, async (message) => {
       }
     }
 
-    const embed = buildRanksEmbed(message.guild.id);
+    const embed = await buildRanksEmbed(message.guild);
     if (!embed) return message.reply('No one is on the ranking yet.');
     return message.reply({ embeds: [embed] });
   }
