@@ -94,19 +94,28 @@ function removeKills(guildId, userId, amount) {
   return { removed: current - updated, total: updated };
 }
 
+// Members with the same kills share the same place, and the next place follows directly
+// (two members tied at #1 -> the next member is #2).
+// Takes a list of [userId, kills] sorted highest first and returns [userId, kills, place] for each.
+function withPlaces(sorted) {
+  let place = 0;
+  return sorted.map(([userId, kills], i) => {
+    if (i === 0 || kills !== sorted[i - 1][1]) place += 1;
+    return [userId, kills, place];
+  });
+}
+
 // Returns an embed, or null if nobody is ranked yet
 function buildRanksEmbed(guildId) {
-  const sorted = Object.entries(getGuildRanks(guildId))
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 10);
+  const all = withPlaces(Object.entries(getGuildRanks(guildId)).sort((a, b) => b[1] - a[1]));
+  if (all.length === 0) return null;
 
-  if (sorted.length === 0) return null;
+  // Top 10 places, plus anyone tied with the 10th member so nobody tied is cut off
+  const cutoff = all[Math.min(9, all.length - 1)][1];
+  const shown = all.filter(([, kills], i) => i < 10 || kills === cutoff).slice(0, 25);
 
-  const medals = ['🥇', '🥈', '🥉'];
-  const lines = sorted.map(([userId, kills], i) => {
-    const place = medals[i] || `**${i + 1}.**`;
-    return `${place} <@${userId}> — **${kills}** kills`;
-  });
+  const medals = { 1: '🥇', 2: '🥈', 3: '🥉' };
+  const lines = shown.map(([userId, kills, place]) => `${medals[place] || `**${place}.**`} <@${userId}> — **${kills}** kills`);
 
   return new EmbedBuilder()
     .setTitle('🏆 Ranking Standing')
@@ -131,11 +140,11 @@ const RANK_BG_FOCUS_Y = 0.4;
 
 // Returns { rank, kills, total }. rank is null when the user has no kills yet.
 function getUserRank(guildId, userId) {
-  const sorted = Object.entries(getGuildRanks(guildId)).sort((a, b) => b[1] - a[1]);
-  const index = sorted.findIndex(([id]) => id === userId);
+  const sorted = withPlaces(Object.entries(getGuildRanks(guildId)).sort((a, b) => b[1] - a[1]));
+  const entry = sorted.find(([id]) => id === userId);
   return {
-    rank: index === -1 ? null : index + 1,
-    kills: index === -1 ? 0 : sorted[index][1],
+    rank: entry ? entry[2] : null, // tied members share the same rank
+    kills: entry ? entry[1] : 0,
     total: sorted.length
   };
 }
