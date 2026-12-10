@@ -1798,6 +1798,17 @@ const HELP_PAGES = [
     ]
   },
   {
+    label: 'Fun',
+    emoji: '💘',
+    color: 0xff69b4,
+    lines: [
+      '`/ship user [other]` — Ships two members and shows their **partner rate**. Leave out the second member to ship with yourself. Use the **Partner / Friendship** buttons to switch to the friendship rate. The same pair always gets the same result. Prefix version: `` `ship @user [@user2] ``',
+      '`/marry user` — Proposes to someone. They have 2 minutes to press **Yes!** or **No...**. You can only be married to one person. Prefix version: `` `marry @user ``',
+      '`/divorce` — Ends your marriage. Prefix version: `` `divorce ``',
+      '`/marriage [user]` — Shows who someone is married to and since when. Prefix version: `` `marriage [@user] ``'
+    ]
+  },
+  {
     label: 'Admin only',
     emoji: '🛡️',
     color: 0xe74c3c,
@@ -1883,6 +1894,20 @@ const slashCommands = [
   new SlashCommandBuilder().setName('info').setDescription('Shows info about the bot'),
   new SlashCommandBuilder().setName('help').setDescription('Shows all commands and how they work'),
   new SlashCommandBuilder().setName('link').setDescription('Show all the links and private servers'),
+  new SlashCommandBuilder()
+    .setName('ship')
+    .setDescription('Ship two members and see their partner or friendship rate 💘')
+    .addUserOption((o) => o.setName('user').setDescription('First member').setRequired(true))
+    .addUserOption((o) => o.setName('other').setDescription('Second member (leave empty to ship with yourself)')),
+  new SlashCommandBuilder()
+    .setName('marry')
+    .setDescription('Propose to someone 💍')
+    .addUserOption((o) => o.setName('user').setDescription('Who do you want to marry?').setRequired(true)),
+  new SlashCommandBuilder().setName('divorce').setDescription('End your marriage 💔'),
+  new SlashCommandBuilder()
+    .setName('marriage')
+    .setDescription('See who someone is married to')
+    .addUserOption((o) => o.setName('user').setDescription('Member to check (default: you)')),
   new SlashCommandBuilder()
     .setName('confess')
     .setDescription('Confess a message anonymously')
@@ -2068,6 +2093,18 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return interaction.respond(choices);
     }
 
+    // Partner / Friendship buttons under /ship (anyone can switch; works on old messages too)
+    if (interaction.isButton() && interaction.customId.startsWith('sh:') && interaction.inGuild()) {
+      try {
+        await interaction.deferUpdate();
+        const [, type, idA, idB] = interaction.customId.split(':');
+        return await interaction.editReply(await buildShipPayload(interaction.guild, idA, idB, type));
+      } catch (err) {
+        console.error('❌ Ship button failed:', err);
+        return;
+      }
+    }
+
     // Hato / Ogarasu buttons under the ranking (anyone can switch; works on old messages too)
     if (interaction.isButton() && interaction.customId.startsWith('rk:') && interaction.inGuild()) {
       try {
@@ -2116,6 +2153,39 @@ client.on(Events.InteractionCreate, async (interaction) => {
           await interaction.reply(payload);
           return interaction.fetchReply();
         }, interaction.user.id);
+
+      case 'ship': {
+        await interaction.deferReply();
+        const idA = interaction.options.getUser('user', true).id;
+        const idB = interaction.options.getUser('other')?.id ?? interaction.user.id;
+        return interaction.editReply(await buildShipPayload(interaction.guild, idA, idB, 'p'));
+      }
+
+      case 'marry': {
+        const target = interaction.options.getUser('user', true);
+        const problem = proposalError(interaction.guild, interaction.user, target);
+        if (problem) return interaction.reply(hidden(problem));
+        return runProposal(
+          async (payload) => {
+            await interaction.reply(payload);
+            return interaction.fetchReply();
+          },
+          interaction.guild,
+          interaction.user,
+          target
+        );
+      }
+
+      case 'divorce': {
+        const result = buildDivorcePayload(interaction.guild, interaction.user);
+        if (result.error) return interaction.reply(hidden(result.error));
+        return interaction.reply(result);
+      }
+
+      case 'marriage': {
+        const user = interaction.options.getUser('user') ?? interaction.user;
+        return interaction.reply({ embeds: [buildMarriageEmbed(interaction.guild, user)], allowedMentions: { parse: [] } });
+      }
 
       case 'link':
         return interaction.reply({ embeds: [buildLinkEmbed()] });
@@ -2447,6 +2517,266 @@ async function handleConfessionReview(interaction) {
   }
 }
 
+// ---------- Ship & marriage (fun commands) ----------
+const MARRIAGES_FILE = path.join(__dirname, 'marriages.json');
+
+function loadMarriages() {
+  try {
+    return JSON.parse(fs.readFileSync(MARRIAGES_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+// Structure: { [guildId]: { [userId]: { partnerId, since } } }  (saved for BOTH people in a marriage)
+const marriages = loadMarriages();
+
+function saveMarriages() {
+  fs.writeFileSync(MARRIAGES_FILE, JSON.stringify(marriages, null, 2));
+}
+
+function getMarriage(guildId, userId) {
+  return marriages[guildId]?.[userId] ?? null;
+}
+
+function createMarriage(guildId, idA, idB) {
+  const guildMarriages = (marriages[guildId] ??= {});
+  const since = Date.now();
+  guildMarriages[idA] = { partnerId: idB, since };
+  guildMarriages[idB] = { partnerId: idA, since };
+  saveMarriages();
+}
+
+// Returns the marriage that was ended, or null if the person was not married
+function endMarriage(guildId, userId) {
+  const marriage = getMarriage(guildId, userId);
+  if (!marriage) return null;
+  delete marriages[guildId][userId];
+  delete marriages[guildId][marriage.partnerId];
+  saveMarriages();
+  return marriage;
+}
+
+const escapeMd = (text) => String(text).replace(/([*_`~|\\])/g, '\\$1');
+
+async function getDisplayName(guild, userId) {
+  const member = await guild.members.fetch(userId).catch(() => null);
+  if (member) return member.displayName;
+  const user = await guild.client.users.fetch(userId).catch(() => null);
+  return user?.username ?? 'Someone';
+}
+
+// ----- Ship -----
+// The percentage comes from the two IDs, so the same pair always gets the same result (and A+B = B+A).
+function shipPercent(idA, idB, type) {
+  const [x, y] = [idA, idB].sort();
+  const hash = crypto.createHash('sha256').update(`${x}:${y}:${type}`).digest();
+  return hash.readUInt32BE(0) % 101;
+}
+
+// First half of one name + second half of the other
+function shipName(nameA, nameB) {
+  const a = [...nameA];
+  const b = [...nameB];
+  return a.slice(0, Math.ceil(a.length / 2)).join('') + b.slice(Math.floor(b.length / 2)).join('');
+}
+
+// Highest 'min' first; the first tier the percentage reaches is used
+const PARTNER_TIERS = [
+  { min: 100, text: '💍 **PERFECT MATCH.** Somebody get the priest, we have a wedding!' },
+  { min: 85, text: '💞 Soulmate energy! Everyone in the server already ships you two.' },
+  { min: 70, text: '😍 Whoa, the chemistry is real. Start picking a wedding venue.' },
+  { min: 55, text: '😊 Not bad at all! A dinner date could work out.' },
+  { min: 40, text: '🤔 There is a spark... a tiny one. Candle-sized, but it is there.' },
+  { min: 25, text: '🥶 Pretty cold in here. Bring a jacket on the first date.' },
+  { min: 10, text: '😬 Awkward... maybe stay in separate group chats.' },
+  { min: 0, text: '💀 Absolutely not. Even the bot is looking away.' }
+];
+
+const FRIEND_TIERS = [
+  { min: 100, text: '👑 **BEST FRIENDS FOREVER.** Ride or die, no questions asked!' },
+  { min: 85, text: '🤝 Inseparable duo! You two finish each other\'s sentences.' },
+  { min: 70, text: '😄 Great friends! Gaming sessions together are guaranteed fun.' },
+  { min: 55, text: '🙂 Solid friendship. You would definitely share your snacks.' },
+  { min: 40, text: '😅 Friendly enough. Good for a casual hello in the chat.' },
+  { min: 25, text: '😐 Just acquaintances... you know each other\'s names at least.' },
+  { min: 10, text: '🫥 You are basically strangers who share a server.' },
+  { min: 0, text: '🚫 Natural enemies. Do NOT put them on the same team.' }
+];
+
+async function buildShipPayload(guild, idA, idB, type = 'p') {
+  const [nameA, nameB] = await Promise.all([getDisplayName(guild, idA), getDisplayName(guild, idB)]);
+  const partner = type === 'p';
+  const same = idA === idB;
+  const marriedToEachOther = getMarriage(guild.id, idA)?.partnerId === idB;
+
+  let pct = shipPercent(idA, idB, type);
+  if (same || (partner && marriedToEachOther)) pct = 100;
+
+  let verdict = (partner ? PARTNER_TIERS : FRIEND_TIERS).find((t) => pct >= t.min).text;
+  if (same) verdict = partner ? '🪞 Self-love is the best love. 100% compatible with yourself!' : '🪞 You are your own best friend. Literally.';
+
+  const filled = Math.round(pct / 10);
+  const bar = (partner ? '❤️' : '💚').repeat(filled) + '🖤'.repeat(10 - filled);
+
+  const lines = [`**${escapeMd(nameA)}** ${partner ? '💞' : '🤝'} **${escapeMd(nameB)}**`];
+  if (!same) lines.push(`✨ Ship name: **${escapeMd(shipName(nameA, nameB))}**`);
+  lines.push('', bar, `**${pct}%**`, verdict);
+
+  if (partner && !same) {
+    if (marriedToEachOther) {
+      lines.push('', '💍 They are already married!');
+    } else {
+      for (const [id, name] of [[idA, nameA], [idB, nameB]]) {
+        const other = getMarriage(guild.id, id);
+        if (other) lines.push('', `👀 **${escapeMd(name)}** is already married to <@${other.partnerId}>... scandalous!`);
+      }
+    }
+  }
+
+  const color = pct < 25 ? 0x7f8c8d : pct < 50 ? 0xe67e22 : pct < 75 ? 0xe91e63 : 0xff4d94;
+  const embed = new EmbedBuilder()
+    .setTitle(partner ? '💘 Partner Rate' : '🤝 Friendship Rate')
+    .setDescription(lines.join('\n'))
+    .setColor(color);
+
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`sh:p:${idA}:${idB}`).setLabel('Partner').setEmoji('💘').setStyle(partner ? ButtonStyle.Primary : ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId(`sh:f:${idA}:${idB}`).setLabel('Friendship').setEmoji('🤝').setStyle(partner ? ButtonStyle.Secondary : ButtonStyle.Primary)
+  );
+  return { embeds: [embed], components: [row] };
+}
+
+// ----- Marriage -----
+const activeProposals = new Set(); // user IDs with a proposal waiting for an answer
+
+// Returns an error text if this proposal is not allowed, otherwise null
+function proposalError(guild, proposer, target) {
+  if (target.id === proposer.id) return '💀 You cannot marry yourself... nice try though.';
+  if (target.bot) return '🤖 Bots cannot get married, they are already committed to their code.';
+
+  const mine = getMarriage(guild.id, proposer.id);
+  if (mine) return `😳 You are already married to <@${mine.partnerId}>! Use \`/divorce\` first.`;
+  const theirs = getMarriage(guild.id, target.id);
+  if (theirs) return `💔 <@${target.id}> is already married to <@${theirs.partnerId}>.`;
+
+  if (activeProposals.has(proposer.id) || activeProposals.has(target.id)) {
+    return '⏳ One of you already has a proposal waiting for an answer. Give it a moment!';
+  }
+  return null;
+}
+
+const WEDDING_LINES = [
+  'The cake is cut, the rings are on. Congratulations! 🎂',
+  'The whole server is throwing rice. 🍚',
+  'May your ping always be low and your love always high. 🎮',
+  'A new power couple has entered the chat. 😎'
+];
+
+// send(payload) must post the message and resolve to it (works for /marry and `marry).
+async function runProposal(send, guild, proposer, target) {
+  activeProposals.add(proposer.id);
+  activeProposals.add(target.id);
+
+  const proposeEmbed = new EmbedBuilder()
+    .setTitle('💍 A proposal!')
+    .setColor(0xff69b4)
+    .setDescription(`<@${proposer.id}> got down on one knee for <@${target.id}>!\n\n**Will you marry them?** 💕`)
+    .setFooter({ text: 'This proposal expires in 2 minutes' });
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('mr:yes').setLabel('Yes!').setEmoji('💍').setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId('mr:no').setLabel('No...').setEmoji('💔').setStyle(ButtonStyle.Danger)
+  );
+
+  let msg;
+  try {
+    msg = await send({
+      content: `<@${target.id}>`,
+      embeds: [proposeEmbed],
+      components: [row],
+      allowedMentions: { users: [target.id] }
+    });
+  } catch (err) {
+    activeProposals.delete(proposer.id);
+    activeProposals.delete(target.id);
+    throw err;
+  }
+
+  const collector = msg.createMessageComponentCollector({ componentType: ComponentType.Button, time: 2 * 60 * 1000 });
+
+  collector.on('collect', async (i) => {
+    try {
+      if (i.user.id !== target.id) {
+        return await i.reply(hidden(`❌ Only <@${target.id}> can answer this proposal.`));
+      }
+      collector.stop('answered');
+
+      if (i.customId === 'mr:yes') {
+        if (getMarriage(guild.id, proposer.id) || getMarriage(guild.id, target.id)) {
+          return await i.update({
+            content: '',
+            embeds: [new EmbedBuilder().setColor(0x95a5a6).setDescription('💔 Too late, one of you got married to someone else in the meantime.')],
+            components: []
+          });
+        }
+        createMarriage(guild.id, proposer.id, target.id);
+        const wedding = new EmbedBuilder()
+          .setTitle('🎉 Just married!')
+          .setColor(0x2ecc71)
+          .setDescription(
+            `💒 <@${proposer.id}> 💍 <@${target.id}>\n\n${WEDDING_LINES[Math.floor(Math.random() * WEDDING_LINES.length)]}`
+          );
+        return await i.update({ content: '', embeds: [wedding], components: [], allowedMentions: { parse: [] } });
+      }
+
+      const rejected = new EmbedBuilder()
+        .setTitle('💔 Proposal declined')
+        .setColor(0xe74c3c)
+        .setDescription(`<@${target.id}> said no to <@${proposer.id}>. Ouch... there is always next time. 🫂`);
+      await i.update({ content: '', embeds: [rejected], components: [], allowedMentions: { parse: [] } });
+    } catch (err) {
+      console.error('❌ Proposal button failed:', err);
+    }
+  });
+
+  collector.on('end', (_collected, reason) => {
+    activeProposals.delete(proposer.id);
+    activeProposals.delete(target.id);
+    if (reason === 'time') {
+      const expired = new EmbedBuilder()
+        .setTitle('⌛ Proposal expired')
+        .setColor(0x95a5a6)
+        .setDescription(`<@${target.id}> never answered <@${proposer.id}>. Awkward...`);
+      msg.edit({ content: '', embeds: [expired], components: [], allowedMentions: { parse: [] } }).catch(() => {});
+    }
+  });
+}
+
+function buildDivorcePayload(guild, user) {
+  const ended = endMarriage(guild.id, user.id);
+  if (!ended) return { error: '❌ You are not married to anyone.' };
+  const embed = new EmbedBuilder()
+    .setTitle('💔 Divorced')
+    .setColor(0x7f8c8d)
+    .setDescription(`<@${user.id}> and <@${ended.partnerId}> are no longer married. Time to heal. 🫂`);
+  return { embeds: [embed], allowedMentions: { parse: [] } };
+}
+
+function buildMarriageEmbed(guild, user) {
+  const marriage = getMarriage(guild.id, user.id);
+  if (!marriage) {
+    return new EmbedBuilder()
+      .setTitle('💔 Single')
+      .setColor(0x95a5a6)
+      .setDescription(`<@${user.id}> is not married. Ready to mingle! Use \`/marry\` to propose.`);
+  }
+  const unix = Math.floor(marriage.since / 1000);
+  return new EmbedBuilder()
+    .setTitle('💞 Married')
+    .setColor(0xff69b4)
+    .setDescription(`<@${user.id}> 💍 <@${marriage.partnerId}>\n\nTogether since <t:${unix}:D> (<t:${unix}:R>)`);
+}
+
 // ---------- Prefix (!) commands ----------
 client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot) return;
@@ -2559,6 +2889,38 @@ client.on(Events.MessageCreate, async (message) => {
 
     if (result.error) return message.reply(result.error);
     return message.reply(result);
+  }
+
+  // !ship @user [@user2]  (leave out the second person to ship with yourself)
+  if (command === '`ship') {
+    const ids = [...new Set([...message.content.matchAll(/<@!?(\d+)>/g)].map((m) => m[1]))];
+    if (ids.length === 0) {
+      return message.reply('Usage: `` `ship @user [@user2] `` — leave out the second person to ship with yourself.');
+    }
+    const [idA, idB] = ids.length === 1 ? [ids[0], message.author.id] : ids;
+    return message.reply({ ...(await buildShipPayload(message.guild, idA, idB, 'p')), allowedMentions: { parse: [] } });
+  }
+
+  // !marry @user
+  if (command === '`marry') {
+    const target = message.mentions.users.first();
+    if (!target) return message.reply('Usage: `` `marry @user ``');
+    const problem = proposalError(message.guild, message.author, target);
+    if (problem) return message.reply({ content: problem, allowedMentions: { parse: [] } });
+    return runProposal((payload) => message.reply(payload), message.guild, message.author, target);
+  }
+
+  // !divorce
+  if (command === '`divorce') {
+    const result = buildDivorcePayload(message.guild, message.author);
+    if (result.error) return message.reply(result.error);
+    return message.reply(result);
+  }
+
+  // !marriage [@user]
+  if (command === '`marriage') {
+    const user = message.mentions.users.first() ?? message.author;
+    return message.reply({ embeds: [buildMarriageEmbed(message.guild, user)], allowedMentions: { parse: [] } });
   }
 
   // !ranks command (everyone)
