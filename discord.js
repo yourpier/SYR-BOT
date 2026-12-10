@@ -110,7 +110,7 @@ function withPlaces(sorted) {
 // Ogarasu board if they have the Ogarasu role (a member with both roles is on both). Members with neither role,
 // or who left the server, are not shown. Each board has its own places (1, 1, 2 ...).
 const RANK_CATEGORIES = [
-  { key: 'hato', label: 'Hato', emoji: '🕊️', roleId: '1556132024840880188' },
+  { key: 'hato', label: 'Hato', emoji: '🕊️', roleId: '1575457950972117074' },
   { key: 'ogarasu', label: 'Ogarasu', emoji: '🐦‍⬛', roleId: '1575458366682038302' }
 ];
 
@@ -151,23 +151,39 @@ async function getCategorizedRanks(guild) {
   return boards;
 }
 
-// Returns an embed, or null if nobody is ranked yet
-async function buildRanksEmbed(guild) {
+// Returns the embed for one board ('hato' or 'ogarasu'), or null if nobody is ranked on either board
+async function buildRanksEmbed(guild, key = 'hato') {
   const boards = await getCategorizedRanks(guild);
   if (RANK_CATEGORIES.every((c) => boards[c.key].length === 0)) return null;
 
-  const medals = { 1: '🥇', 2: '🥈', 3: '🥉' };
-  const embed = new EmbedBuilder().setTitle('🏆 Ranking Standing').setColor(0xf1c40f).setFooter({ text: 'Top 10 by kills in each role' });
+  const c = RANK_CATEGORIES.find((x) => x.key === key) ?? RANK_CATEGORIES[0];
+  const board = boards[c.key];
 
-  for (const c of RANK_CATEGORIES) {
-    const board = boards[c.key];
-    // Top 10 members, plus anyone tied with the 10th so nobody tied is cut off
-    const cutoff = board.length ? board[Math.min(9, board.length - 1)][1] : 0;
-    const shown = board.filter(([, kills], i) => i < 10 || kills === cutoff).slice(0, 20);
-    const lines = shown.map(([userId, kills, place]) => `${medals[place] || `**${place}.**`} <@${userId}> — **${kills}** kills`);
-    embed.addFields({ name: `${c.emoji} ${c.label}`, value: lines.join('\n') || '*No one ranked yet*' });
-  }
-  return embed;
+  // Top 10 members, plus anyone tied with the 10th so nobody tied is cut off
+  const cutoff = board.length ? board[Math.min(9, board.length - 1)][1] : 0;
+  const shown = board.filter(([, kills], i) => i < 10 || kills === cutoff).slice(0, 25);
+
+  const medals = { 1: '🥇', 2: '🥈', 3: '🥉' };
+  const lines = shown.map(([userId, kills, place]) => `${medals[place] || `**${place}.**`} <@${userId}> — **${kills}** kills`);
+
+  return new EmbedBuilder()
+    .setTitle(`🏆 Ranking Standing — ${c.emoji} ${c.label}`)
+    .setDescription(lines.join('\n') || '*No one ranked in this role yet*')
+    .setColor(0xf1c40f)
+    .setFooter({ text: `Top 10 by kills · ${c.label} members only` });
+}
+
+// Hato / Ogarasu buttons under the ranking. The selected one is highlighted.
+function buildRankButtons(activeKey = 'hato') {
+  return new ActionRowBuilder().addComponents(
+    RANK_CATEGORIES.map((c) =>
+      new ButtonBuilder()
+        .setCustomId(`rk:${c.key}`)
+        .setLabel(c.label)
+        .setEmoji(c.emoji)
+        .setStyle(c.key === activeKey ? ButtonStyle.Primary : ButtonStyle.Secondary)
+    )
+  );
 }
 
 // ---------- Rank card (image for !ranks @user) ----------
@@ -1763,7 +1779,7 @@ const HELP_PAGES = [
     emoji: '🏆',
     color: 0xf1c40f,
     lines: [
-      '`/ranks` — Shows the top 10 members by kills for each role (Hato and Ogarasu), highest first. Members with the same kills share the same place. Prefix version: `` `ranks` ``',
+      '`/ranks` — Shows the top 10 members by kills for Hato, with buttons to switch between the Hato and Ogarasu rankings. Members with the same kills share the same place. Prefix version: `` `ranks` ``',
       '`/ranks user` — Shows a rank card with that member\'s profile picture, kills and rank number within their role. Prefix version: `` `ranks @user` ``'
     ]
   },
@@ -2052,6 +2068,20 @@ client.on(Events.InteractionCreate, async (interaction) => {
       return interaction.respond(choices);
     }
 
+    // Hato / Ogarasu buttons under the ranking (anyone can switch; works on old messages too)
+    if (interaction.isButton() && interaction.customId.startsWith('rk:') && interaction.inGuild()) {
+      try {
+        await interaction.deferUpdate();
+        const key = interaction.customId.slice(3);
+        const embed = await buildRanksEmbed(interaction.guild, key);
+        if (!embed) return;
+        return await interaction.editReply({ embeds: [embed], components: [buildRankButtons(key)] });
+      } catch (err) {
+        console.error('❌ Rank button failed:', err);
+        return;
+      }
+    }
+
     if (interaction.isButton() && interaction.customId.startsWith('cfs:')) {
       return handleConfessionReview(interaction);
     }
@@ -2103,7 +2133,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         await interaction.deferReply(); // looking up everyone's roles can take a few seconds
         const embed = await buildRanksEmbed(interaction.guild);
         if (!embed) return interaction.editReply('No one is on the ranking yet.');
-        return interaction.editReply({ embeds: [embed] });
+        return interaction.editReply({ embeds: [embed], components: [buildRankButtons()] });
       }
 
       case 'gcash': {
@@ -2549,7 +2579,7 @@ client.on(Events.MessageCreate, async (message) => {
 
     const embed = await buildRanksEmbed(message.guild);
     if (!embed) return message.reply('No one is on the ranking yet.');
-    return message.reply({ embeds: [embed] });
+    return message.reply({ embeds: [embed], components: [buildRankButtons()] });
   }
 
   // !akill @user [amount] (admin only)
