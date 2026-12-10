@@ -1807,9 +1807,9 @@ const HELP_PAGES = [
       '`/marry user` — Proposes to someone. They have 2 minutes to press **Yes!** or **No...**. You can only be married to one person, and married couples automatically share one family. Prefix version: `` `marry @user ``',
       '`/divorce` — Asks your partner for a divorce. The marriage only ends if **they agree**. Prefix version: `` `divorce ``',
       '`/marriage [user]` — Shows who someone is married to and since when. Prefix version: `` `marriage [@user] ``',
-      '`/family tree [user]` — Shows a family tree. Prefix version: `` `family [@user] ``',
+      '`/family tree [user]` — Shows a family tree as a clean picture with everyone\'s profile picture and name. Prefix version: `` `family [@user] ``',
       '`/family addchild user` / `/family addparent user` — Adds a child or parent. They must accept, a child has at most 2 parents, and a parent\'s spouse becomes a parent too. Prefix version: `` `family addchild @user `` / `` `family addparent @user ``',
-      '`/family remove user` — Removes a parent or child from your family. Prefix version: `` `family remove @user ``'
+      '`/family remove user` — Asks to remove a parent or child from your family. The other member must **approve** it, then the family tree is updated. Prefix version: `` `family remove @user ``'
     ]
   },
   {
@@ -2234,13 +2234,21 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
         if (sub === 'tree') {
           await interaction.deferReply();
-          const embed = await buildFamilyTreeEmbed(interaction.guild, target ?? interaction.user);
-          return interaction.editReply({ embeds: [embed] });
+          const payload = await buildFamilyTreePayload(interaction.guild, target ?? interaction.user);
+          return interaction.editReply({ ...payload, allowedMentions: { parse: [] } });
         }
         if (sub === 'remove') {
-          const result = removeFamilyLink(interaction.guild.id, interaction.user.id, target.id);
-          if (result.error) return interaction.reply(hidden(result.error));
-          return interaction.reply({ embeds: [result.embed], allowedMentions: { parse: [] } });
+          const problem = familyRemoveError(interaction.guild, interaction.user, target);
+          if (problem) return interaction.reply(hidden(problem));
+          return startFamilyRemoval(
+            async (payload) => {
+              await interaction.reply(payload);
+              return interaction.fetchReply();
+            },
+            interaction.guild,
+            interaction.user,
+            target
+          );
         }
 
         const role = sub === 'addchild' ? 'child' : 'parent';
@@ -2895,8 +2903,11 @@ async function runConsent(send, o) {
         return await i.reply(hidden(`❌ Only <@${o.answererId}> can answer this.`));
       }
       collector.stop('answered');
+      await i.deferUpdate(); // drawing the family tree can take longer than Discord's 3 second limit
       const result = i.customId === 'cs:yes' ? await o.onYes() : o.noEmbed;
-      await i.update({ content: '', embeds: [result], components: [], allowedMentions: { parse: [] } });
+      // onYes can return an embed, or a full payload like { embeds, files }
+      const payload = result instanceof EmbedBuilder ? { embeds: [result] } : result;
+      await i.editReply({ content: '', components: [], allowedMentions: { parse: [] }, ...payload });
     } catch (err) {
       console.error('❌ Consent button failed:', err);
     }
@@ -3059,18 +3070,77 @@ function startFamilyRequest(send, guild, actor, target, role) {
   });
 }
 
-// Removes a parent/child link between two people (either one can do it). Returns { embed } or { error }.
-function removeFamilyLink(guildId, actorId, targetId) {
-  let parentId;
-  let childId;
-  if (getParents(guildId, targetId).includes(actorId)) [parentId, childId] = [actorId, targetId];
-  else if (getParents(guildId, actorId).includes(targetId)) [parentId, childId] = [targetId, actorId];
-  else return { error: '❌ You and that member are not parent and child.' };
+// Finds which one is the parent and which the child. Returns { parentId, childId } or { error }.
+function findFamilyLink(guildId, actorId, targetId) {
+  if (actorId === targetId) return { error: '💀 You cannot remove yourself.' };
+  if (getParents(guildId, targetId).includes(actorId)) return { parentId: actorId, childId: targetId };
+  if (getParents(guildId, actorId).includes(targetId)) return { parentId: targetId, childId: actorId };
+  return { error: '❌ You and that member are not parent and child.' };
+}
 
-  families[guildId][childId] = families[guildId][childId].filter((id) => id !== parentId);
-  if (families[guildId][childId].length === 0) delete families[guildId][childId];
+// Returns an error text if this person cannot ask to remove a family member right now, otherwise null
+function familyRemoveError(guild, actor, target) {
+  if (target.bot) return '🤖 Bots do not have families, they have source code.';
+  const link = findFamilyLink(guild.id, actor.id, target.id);
+  if (link.error) return link.error;
+  if (activeProposals.has(actor.id) || activeProposals.has(target.id)) {
+    return '⏳ There is already a request waiting for an answer. Give it a moment!';
+  }
+  return null;
+}
+
+// Actually removes the link. A married couple is one family, so the parent's spouse is removed as a parent too
+// (otherwise the child would still show up under the same couple in the tree).
+function applyFamilyRemoval(guildId, parentId, childId) {
+  const spouseId = getSpouseId(guildId, parentId);
+  const toRemove = new Set([parentId]);
+  if (spouseId && spouseId !== childId) toRemove.add(spouseId);
+
+  const parents = getParents(guildId, childId).filter((id) => !toRemove.has(id));
+  if (parents.length === 0) delete families[guildId]?.[childId];
+  else families[guildId][childId] = parents;
   saveFamilies();
-  return { embed: simpleEmbed('✂️ Family link removed', 0x95a5a6, `<@${parentId}> is no longer the parent of <@${childId}>.`) };
+  return [...toRemove];
+}
+
+// Removing a family member must be approved by the other member (like adding one).
+function startFamilyRemoval(send, guild, actor, target) {
+  const { parentId, childId } = findFamilyLink(guild.id, actor.id, target.id);
+  const spouseId = getSpouseId(guild.id, parentId);
+  const spouseNote =
+    spouseId && spouseId !== childId && getParents(guild.id, childId).includes(spouseId)
+      ? `\n💍 <@${spouseId}> is married to <@${parentId}>, so they are removed as a parent too.`
+      : '';
+
+  return runConsent(send, {
+    answererId: target.id,
+    lockIds: [actor.id, target.id],
+    title: '✂️ Remove family member',
+    color: 0xe67e22,
+    description: `<@${actor.id}> wants to remove <@${target.id}> from their family.\n<@${parentId}> would no longer be the parent of <@${childId}>.${spouseNote}\n\n**<@${target.id}>, do you agree?** The family only changes if you say yes.`,
+    yesLabel: 'Agree',
+    yesEmoji: '✂️',
+    yesStyle: ButtonStyle.Secondary,
+    noLabel: 'Keep family',
+    noEmoji: '💞',
+    noStyle: ButtonStyle.Success,
+    expiredText: `<@${target.id}> never answered, so nothing changed in the family of <@${actor.id}>.`,
+    noEmbed: simpleEmbed('💞 Still family', 0x2ecc71, `<@${target.id}> chose to stay. The family of <@${actor.id}> stays the same.`),
+    onYes: async () => {
+      const link = findFamilyLink(guild.id, actor.id, target.id);
+      if (link.error) return simpleEmbed('ℹ️ Already removed', 0x95a5a6, 'This family link no longer exists.');
+      const removed = applyFamilyRemoval(guild.id, link.parentId, link.childId);
+      const who = removed.map((id) => `<@${id}>`).join(' & ');
+      const embed = simpleEmbed(
+        '✂️ Family member removed',
+        0x95a5a6,
+        `${who} ${removed.length > 1 ? 'are' : 'is'} no longer ${removed.length > 1 ? 'the parents' : 'the parent'} of <@${link.childId}>.\nThe family tree was updated. 🌳`
+      );
+      // Show the updated family tree right under the confirmation
+      const tree = await buildFamilyTreePayload(guild, actor);
+      return { embeds: [embed, ...(tree.embeds ?? [])], files: tree.files ?? [] };
+    }
+  });
 }
 
 // Builds the tree starting from `id`, listing children (and their spouses) below it
@@ -3094,7 +3164,98 @@ function buildFamilyNode(guildId, id, depth, seen, budget) {
   return node;
 }
 
-async function buildFamilyTreeEmbed(guild, user) {
+// ---- Family tree image: clean white background, profile pictures and names ----
+const TREE = {
+  avatar: 96, // profile picture diameter
+  slot: 150, // width reserved for one person (picture + name)
+  coupleGap: 14, // space between the two people of a married couple
+  siblingGap: 28, // space between two family branches
+  levelHeight: 230, // distance from one generation to the next
+  margin: 60,
+  header: 110
+};
+const TREE_FONT = 'sans-serif';
+
+function treeNodeWidth(n) {
+  return n.spouseId ? TREE.slot * 2 + TREE.coupleGap : TREE.slot;
+}
+
+// Gives every node its subtree width, then its x (centre) and y (top of the picture)
+function layoutFamilyNode(n, left, depth) {
+  const kidsWidth = n.children.reduce((sum, c, i) => sum + subtreeWidth(c) + (i ? TREE.siblingGap : 0), 0);
+  const width = Math.max(treeNodeWidth(n), kidsWidth);
+  n.x = left + width / 2;
+  n.y = TREE.header + TREE.margin / 2 + depth * TREE.levelHeight;
+  let cursor = left + (width - kidsWidth) / 2;
+  for (const c of n.children) {
+    layoutFamilyNode(c, cursor, depth + 1);
+    cursor += subtreeWidth(c) + TREE.siblingGap;
+  }
+  return width;
+}
+function subtreeWidth(n) {
+  if (n._w === undefined) {
+    const kids = n.children.reduce((sum, c, i) => sum + subtreeWidth(c) + (i ? TREE.siblingGap : 0), 0);
+    n._w = Math.max(treeNodeWidth(n), kids);
+  }
+  return n._w;
+}
+const treeDepth = (n) => 1 + Math.max(0, ...n.children.map(treeDepth));
+
+function fitText(ctx, text, maxWidth) {
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  let t = [...text];
+  while (t.length > 1 && ctx.measureText(t.join('') + '…').width > maxWidth) t.pop();
+  return t.join('') + '…';
+}
+
+function drawHeart(ctx, cx, cy, size, color) {
+  const s = size / 2;
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy + s * 0.9);
+  ctx.bezierCurveTo(cx - s * 1.6, cy - s * 0.2, cx - s * 0.7, cy - s * 1.3, cx, cy - s * 0.4);
+  ctx.bezierCurveTo(cx + s * 0.7, cy - s * 1.3, cx + s * 1.6, cy - s * 0.2, cx, cy + s * 0.9);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function drawPerson(ctx, cx, top, person, highlight) {
+  const r = TREE.avatar / 2;
+  const cy = top + r;
+
+  // soft ring (blue for the member the tree was opened for)
+  ctx.beginPath();
+  ctx.arc(cx, cy, r + 4, 0, Math.PI * 2);
+  ctx.fillStyle = highlight ? '#4f8cff' : '#e3e6ea';
+  ctx.fill();
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.closePath();
+  ctx.clip();
+  if (person.avatar) {
+    ctx.drawImage(person.avatar, cx - r, top, TREE.avatar, TREE.avatar);
+  } else {
+    ctx.fillStyle = '#c9ced6';
+    ctx.fillRect(cx - r, top, TREE.avatar, TREE.avatar);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `bold 40px ${TREE_FONT}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText([...person.name][0]?.toUpperCase() ?? '?', cx, cy);
+  }
+  ctx.restore();
+
+  ctx.fillStyle = '#1f2328';
+  ctx.font = `bold 20px ${TREE_FONT}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillText(fitText(ctx, person.name, TREE.slot - 16), cx, top + TREE.avatar + 34);
+}
+
+async function buildFamilyTreePayload(guild, user) {
   const gid = guild.id;
 
   // Climb up to 3 generations to find the top of this person's family (a married-in partner follows their spouse's side)
@@ -3117,34 +3278,111 @@ async function buildFamilyTreeEmbed(guild, user) {
   };
   collect(root);
 
-  const names = new Map();
-  await Promise.all([...ids].map(async (id) => names.set(id, (await getDisplayName(guild, id)).replace(/`/g, "'").slice(0, 20))));
-
-  const label = (n) => {
-    const mark = (id) => `${names.get(id)}${id === user.id ? ' ⭐' : ''}`;
-    return n.spouseId ? `${mark(n.id)} 💍 ${mark(n.spouseId)}` : mark(n.id);
-  };
-  const lines = [label(root)];
-  const draw = (children, prefix) =>
-    children.forEach((child, i) => {
-      const last = i === children.length - 1;
-      lines.push(`${prefix}${last ? '└─ ' : '├─ '}${label(child)}`);
-      draw(child.children, prefix + (last ? '   ' : '│  '));
-    });
-  draw(root.children, '');
-  if (budget.cut) lines.push('… and more');
+  // name + profile picture of everybody in the tree
+  const people = new Map();
+  await Promise.all(
+    [...ids].map(async (id) => {
+      const member = await guild.members.fetch(id).catch(() => null);
+      const u = member?.user ?? (await guild.client.users.fetch(id).catch(() => null));
+      const name = member?.displayName ?? u?.username ?? 'Someone';
+      people.set(id, { name, avatar: u ? await loadAvatar(member ?? u) : null });
+    })
+  );
+  const ownerName = people.get(user.id)?.name ?? (await getDisplayName(guild, user.id));
 
   const alone = root.children.length === 0 && !root.spouseId && rootId === user.id;
-  const name = names.get(user.id);
-  return new EmbedBuilder()
-    .setTitle(`🌳 ${name}'s Family Tree`)
-    .setColor(0x2ecc71)
-    .setDescription(
-      alone
-        ? 'No family yet! Use `/family addchild`, `/family addparent` or `/marry` someone to start one. 💞'
-        : `\`\`\`\n${lines.join('\n')}\n\`\`\``
-    )
-    .setFooter({ text: '⭐ = you · 💍 = married · married couples share one family' });
+  if (alone) {
+    return {
+      embeds: [
+        simpleEmbed(`🌳 ${escapeMd(ownerName)}'s Family Tree`, 0x2ecc71, 'No family yet! Use `/family addchild`, `/family addparent` or `/marry` someone to start one. 💞')
+      ]
+    };
+  }
+
+  // size of the picture
+  const totalWidth = subtreeWidth(root);
+  const W = Math.max(Math.ceil(totalWidth + TREE.margin * 2), 620);
+  const H = TREE.header + TREE.margin + treeDepth(root) * TREE.levelHeight - 40;
+  layoutFamilyNode(root, (W - totalWidth) / 2, 0);
+
+  const canvas = createCanvas(W, H);
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#ffffff'; // clean white background
+  ctx.fillRect(0, 0, W, H);
+
+  // title
+  ctx.fillStyle = '#1f2328';
+  ctx.font = `bold 38px ${TREE_FONT}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'alphabetic';
+  ctx.fillText(fitText(ctx, `${ownerName}'s Family Tree`, W - 80), W / 2, 62);
+  ctx.strokeStyle = '#e3e6ea';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(W / 2 - 60, 84);
+  ctx.lineTo(W / 2 + 60, 84);
+  ctx.stroke();
+
+  // lines first, so the pictures are drawn on top
+  const line = '#b8bec7';
+  ctx.strokeStyle = line;
+  ctx.lineWidth = 3;
+  ctx.lineCap = 'round';
+  const drawLines = (n) => {
+    const avatarMid = n.y + TREE.avatar / 2;
+    if (n.spouseId) {
+      const half = (TREE.slot + TREE.coupleGap) / 2;
+      ctx.beginPath();
+      ctx.moveTo(n.x - half, avatarMid);
+      ctx.lineTo(n.x + half, avatarMid);
+      ctx.stroke();
+    }
+    if (n.children.length) {
+      const fromY = n.spouseId ? avatarMid + 10 : n.y + TREE.avatar + 46;
+      const midY = n.y + TREE.avatar + 70;
+      const childTop = (c) => c.y - 6;
+      ctx.beginPath();
+      ctx.moveTo(n.x, fromY);
+      ctx.lineTo(n.x, midY);
+      const xs = n.children.map((c) => c.x);
+      ctx.moveTo(Math.min(...xs, n.x), midY);
+      ctx.lineTo(Math.max(...xs, n.x), midY);
+      for (const c of n.children) {
+        ctx.moveTo(c.x, midY);
+        ctx.lineTo(c.x, childTop(c));
+      }
+      ctx.stroke();
+    }
+    n.children.forEach(drawLines);
+  };
+  drawLines(root);
+
+  const drawNode = (n) => {
+    if (n.spouseId) {
+      const half = (TREE.slot + TREE.coupleGap) / 2;
+      drawPerson(ctx, n.x - half, n.y, people.get(n.id), n.id === user.id);
+      drawPerson(ctx, n.x + half, n.y, people.get(n.spouseId), n.spouseId === user.id);
+      const my = n.y + TREE.avatar / 2;
+      ctx.beginPath();
+      ctx.arc(n.x, my, 15, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      drawHeart(ctx, n.x, my, 22, '#ff5c8a');
+    } else {
+      drawPerson(ctx, n.x, n.y, people.get(n.id), n.id === user.id);
+    }
+    n.children.forEach(drawNode);
+  };
+  drawNode(root);
+
+  if (budget.cut) {
+    ctx.fillStyle = '#8b929b';
+    ctx.font = `18px ${TREE_FONT}`;
+    ctx.textAlign = 'right';
+    ctx.fillText('… and more', W - 30, H - 20);
+  }
+
+  return { files: [new AttachmentBuilder(canvas.toBuffer('image/png'), { name: 'family-tree.png' })] };
 }
 
 // ----- Random ship -----
@@ -3319,16 +3557,16 @@ client.on(Events.MessageCreate, async (message) => {
     const target = message.mentions.users.first();
 
     if (!sub || sub === 'tree' || sub.startsWith('<@')) {
-      const embed = await buildFamilyTreeEmbed(message.guild, target ?? message.author);
-      return message.reply({ embeds: [embed], allowedMentions: { parse: [] } });
+      const payload = await buildFamilyTreePayload(message.guild, target ?? message.author);
+      return message.reply({ ...payload, allowedMentions: { parse: [] } });
     }
     if (!['addchild', 'addparent', 'remove'].includes(sub) || !target) {
       return message.reply('Usage: `` `family [tree] [@user] ``, `` `family addchild @user ``, `` `family addparent @user `` or `` `family remove @user ``');
     }
     if (sub === 'remove') {
-      const result = removeFamilyLink(message.guild.id, message.author.id, target.id);
-      if (result.error) return message.reply(result.error);
-      return message.reply({ embeds: [result.embed], allowedMentions: { parse: [] } });
+      const problem = familyRemoveError(message.guild, message.author, target);
+      if (problem) return message.reply({ content: problem, allowedMentions: { parse: [] } });
+      return startFamilyRemoval((payload) => message.reply(payload), message.guild, message.author, target);
     }
 
     const role = sub === 'addchild' ? 'child' : 'parent';
