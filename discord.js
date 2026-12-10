@@ -493,6 +493,38 @@ function saveLogConfig() {
 // Structure: { [guildId]: { confess: { channelId, threadId }, mod: { channelId, threadId } } }
 const logConfig = loadLogConfig();
 
+// ---------- Confession on/off switch (saved to settings.json) ----------
+// Confessions are ON by default. An admin can turn them off with /set confess toggle or `set confess off.
+const SETTINGS_FILE = path.join(__dirname, 'settings.json');
+
+function loadSettings() {
+  try {
+    return JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+// Structure: { [guildId]: { confessEnabled: boolean } }
+const settings = loadSettings();
+
+function isConfessEnabled(guildId) {
+  return settings[guildId]?.confessEnabled !== false;
+}
+
+// Returns the reply text
+function setConfessEnabled(guild, enabled, actor) {
+  const was = isConfessEnabled(guild.id);
+  settings[guild.id] = { ...(settings[guild.id] ?? {}), confessEnabled: enabled };
+  fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2));
+
+  if (was === enabled) return `ℹ️ Confessions are already **${enabled ? 'on' : 'off'}**.`;
+  logMod(guild, actor, enabled ? 'Confessions enabled' : 'Confessions disabled', `The confess command was turned ${enabled ? 'on' : 'off'}.`);
+  return enabled ? '✅ Confessions are now **on**.' : '✅ Confessions are now **off**. `/confess` and `` `confess `` will not work until an admin turns them back on.';
+}
+
+const CONFESS_OFF_TEXT = '❌ Confessions are turned off in this server.';
+
 const LOG_KINDS = {
   confess: {
     label: 'Confess log',
@@ -1660,6 +1692,7 @@ const HELP_PAGES = [
       '`/setscrim` — Posts a scrim announcement (GMT+8, live countdown, scrim ID) and pings the hato role 1 hour before. Prefix version: `` `setscrim [clan] [clan] [formats] [banned styles] [rules] [private server] [time]` ``',
       '`/cancelscrim` — Removes a scrim announcement by its scrim ID. Prefix version: `` `cancelscrim [scrimid]` ``',
       '`/sethp` — Sets up a honeypot channel: anyone who chats there is DMed, kicked, and has their last 10 minutes of messages deleted. Use `` `sethp` `` in the channel (or `` `sethp #channel` ``), and `` `sethp off` `` to disable it.',
+      '`/set confess toggle` — Turns the confess command on or off for the whole server (on by default). Prefix version: `` `set confess on `` / `` `set confess off ``',
       '`/set confess log` — Creates a **private thread** that logs who sent each confession. Only admins (anyone with Manage Threads) and people added to it can see it. Prefix version: `` `set confess log [#channel|off] ``',
       '`/set mod log` — Creates a **private thread** that logs moderator actions: the bot\'s admin commands, honeypot kicks, and bans, kicks, timeouts and deleted messages done in Discord. Prefix version: `` `set mod log [#channel|off] ``',
       'Bot **global admins** can use every admin command in every server.'
@@ -1749,6 +1782,12 @@ const slashCommands = [
         .setName('confess')
         .setDescription('Confession settings')
         .addSubcommand((s) => logSubcommand(s, 'Create a private thread that logs who sent each confession'))
+        .addSubcommand((s) =>
+          s
+            .setName('toggle')
+            .setDescription('Turn the confess command on or off')
+            .addBooleanOption((o) => o.setName('enabled').setDescription('True = on, False = off').setRequired(true))
+        )
     )
     .addSubcommandGroup((g) =>
       g
@@ -1925,6 +1964,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return interaction.reply('I am Syr, a Discord bot made by Adrian!');
 
       case 'confess': {
+        if (!isConfessEnabled(interaction.guildId)) return interaction.reply(hidden(CONFESS_OFF_TEXT));
         const text = interaction.options.getString('message', true).trim();
         let sent;
         try {
@@ -2017,6 +2057,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
           return interaction.reply(hidden('❌ Only admins can use this command.'));
         }
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+        if (interaction.options.getSubcommand() === 'toggle') {
+          return interaction.editReply(setConfessEnabled(interaction.guild, interaction.options.getBoolean('enabled', true), interaction.user));
+        }
 
         const kind = interaction.options.getSubcommandGroup(); // 'confess' or 'mod'
         if (interaction.options.getBoolean('disable')) {
@@ -2159,6 +2203,7 @@ client.on(Events.MessageCreate, async (message) => {
 
   // `confess [message]  post a message anonymously (the original is deleted)
   if (command === '`confess') {
+    if (!isConfessEnabled(message.guild.id)) return message.reply(CONFESS_OFF_TEXT);
     const text = message.content.trim().slice('`confess'.length).trim();
     if (!text) return message.reply('Usage: `` `confess [message] ``');
     if (text.length > 1000) return message.reply('❌ A confession can be at most 1000 characters.');
@@ -2309,8 +2354,13 @@ client.on(Events.MessageCreate, async (message) => {
       .split(/\s+/)
       .slice(1)
       .map((a) => a.toLowerCase());
+    if (kind === 'confess' && ['on', 'off', 'enable', 'disable'].includes(what)) {
+      return message.reply(setConfessEnabled(message.guild, ['on', 'enable'].includes(what), message.author));
+    }
     if (!['confess', 'mod'].includes(kind) || what !== 'log') {
-      return message.reply('Usage: `` `set confess log [#channel|off] `` or `` `set mod log [#channel|off] ``');
+      return message.reply(
+        'Usage: `` `set confess on|off `` , `` `set confess log [#channel|off] `` or `` `set mod log [#channel|off] ``'
+      );
     }
     if (extra === 'off') return message.reply(await disableLog(message.guild, kind, message.author));
 
