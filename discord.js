@@ -15,7 +15,9 @@ const {
   ActionRowBuilder,
   ButtonBuilder,
   ButtonStyle,
-  ComponentType
+  ComponentType,
+  AuditLogEvent,
+  ThreadAutoArchiveDuration
 } = require('discord.js');
 const { createCanvas, loadImage } = require('@napi-rs/canvas'); // npm install @napi-rs/canvas
 
@@ -30,12 +32,18 @@ const { createCanvas, loadImage } = require('@napi-rs/canvas'); // npm install @
 //
 // The honeypot (!sethp) needs these bot permissions: View Channels, Read Message History,
 // Manage Messages and Kick Members. The bot's role must also be ABOVE the members it should kick.
+//
+// /set confess log and /set mod log create a PRIVATE thread, so the bot needs these permissions in that
+// channel: View Channel, Create Private Threads, Send Messages in Threads and Manage Threads.
+// The mod log also records bans, kicks, timeouts and deleted messages done in Discord. For that the bot
+// needs the View Audit Log permission. Restart the bot after updating so the new intent is used.
 
 const client = new Client({
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
-    GatewayIntentBits.MessageContent
+    GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildModeration // lets the mod log see bans, kicks and timeouts (not a privileged intent)
   ]
 });
 
@@ -294,7 +302,12 @@ function getGuildScrims(guildId) {
 }
 
 // ---------- Permissions ----------
+// Bot-wide admins: treated as admins in every server, whatever their Discord permissions are.
+const GLOBAL_ADMIN_IDS = ['1012994189887275098'];
+
 function isAdmin(member) {
+  const userId = member?.user?.id ?? member?.id;
+  if (userId && GLOBAL_ADMIN_IDS.includes(userId)) return true;
   return member?.permissions?.has?.(PermissionsBitField.Flags.Administrator) ?? false;
 }
 
@@ -442,11 +455,293 @@ async function handleHoneypot(message) {
 
     const deleted = await deleteRecentMessages(guild, message.author.id, HONEYPOT_WINDOW_MS);
     console.log(`🍯 Honeypot kicked ${message.author.tag} in ${guild.name} and deleted ${deleted} recent message(s).`);
+    logMod(
+      guild,
+      'Honeypot (automatic)',
+      'Honeypot kick',
+      `Kicked ${userLabel(message.author)} for chatting in <#${message.channelId}>.\nDeleted ${deleted} recent message(s).`
+    );
   } catch (err) {
     console.error('❌ Honeypot error:', err);
   }
   return true;
 }
+
+// ---------- Log threads: confess log + mod log (saved to logs.json) ----------
+// /set confess log -> a PRIVATE thread that records who sent each confession.
+// /set mod log     -> a PRIVATE thread that records moderator actions.
+// A private thread can only be seen by the people added to it and by members with Manage Threads
+// (admins have that). It is created with invitable:false, so people inside it cannot add others.
+// Log messages never @mention a user: a mention inside a private thread could add that person to it.
+const LOGS_FILE = path.join(__dirname, 'logs.json');
+
+function loadLogConfig() {
+  try {
+    return JSON.parse(fs.readFileSync(LOGS_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+function saveLogConfig() {
+  fs.writeFileSync(LOGS_FILE, JSON.stringify(logConfig, null, 2));
+}
+
+// Structure: { [guildId]: { confess: { channelId, threadId }, mod: { channelId, threadId } } }
+const logConfig = loadLogConfig();
+
+const LOG_KINDS = {
+  confess: {
+    label: 'Confess log',
+    threadName: 'confess-log',
+    summary: 'who sent each confession',
+    intro:
+      '🤫 **Confess log**\n' +
+      'Every confession sent in this server is logged here with the person who sent it.\n' +
+      'Only people added to this thread and members with **Manage Threads** (like admins) can see it.'
+  },
+  mod: {
+    label: 'Mod log',
+    threadName: 'mod-log',
+    summary: 'moderator actions',
+    intro:
+      '🛡️ **Mod log**\n' +
+      'Moderator actions are logged here: the bot\'s admin commands, honeypot kicks, and bans, kicks, ' +
+      'timeouts and deleted messages done in Discord (needs the **View Audit Log** permission).\n' +
+      'Only people added to this thread and members with **Manage Threads** (like admins) can see it.'
+  }
+};
+
+// Plain text on purpose (no @mention): a mention inside a private thread could add that person to it.
+function userLabel(user) {
+  const u = user?.user ?? user;
+  if (!u) return 'unknown';
+  return `${u.username ?? 'unknown'} (ID: ${u.id})`;
+}
+
+// Opens the log thread of this server (un-archives it if needed). Returns null if the log is off.
+async function getLogThread(guild, kind) {
+  const cfg = logConfig[guild.id]?.[kind];
+  if (!cfg) return null;
+  try {
+    const thread = await client.channels.fetch(cfg.threadId);
+    if (!thread?.isThread?.()) return null;
+    if (thread.archived) await thread.setArchived(false).catch(() => {});
+    return thread;
+  } catch (err) {
+    if (err.code === 10003) {
+      // The thread was deleted: forget it so we stop trying
+      delete logConfig[guild.id][kind];
+      saveLogConfig();
+      console.warn(`⚠️ The ${kind} log thread in guild ${guild.id} was deleted, so that log was turned off.`);
+    } else {
+      console.error(`❌ Could not open the ${kind} log thread:`, err.message);
+    }
+    return null;
+  }
+}
+
+// Records who sent a confession in the confess log thread (does nothing if the log is off)
+async function logConfession(guild, author, channel, sent, text) {
+  try {
+    const thread = await getLogThread(guild, 'confess');
+    if (!thread) return;
+
+    const embed = new EmbedBuilder()
+      .setTitle('🤫 Confession log')
+      .setColor(0x9b59b6)
+      .setDescription(text.slice(0, 4000))
+      .addFields(
+        { name: 'Sent by', value: userLabel(author).slice(0, 1024) },
+        { name: 'Channel', value: `<#${channel.id}>`, inline: true }
+      )
+      .setTimestamp();
+    if (sent?.url) embed.addFields({ name: 'Posted confession', value: `[Jump to message](${sent.url})`, inline: true });
+
+    await thread.send({ embeds: [embed], allowedMentions: { parse: [] } });
+  } catch (err) {
+    console.error('❌ Confess log failed:', err);
+  }
+}
+
+// Records a moderator action in the mod log thread (does nothing if the log is off).
+// moderator is a user/member, or plain text such as 'Honeypot (automatic)'.
+async function logMod(guild, moderator, action, details, color = 0xe67e22) {
+  try {
+    const thread = await getLogThread(guild, 'mod');
+    if (!thread) return;
+
+    let who = typeof moderator === 'string' ? moderator : userLabel(moderator);
+    const modId = typeof moderator === 'string' ? null : (moderator?.user ?? moderator)?.id;
+    if (modId && GLOBAL_ADMIN_IDS.includes(modId)) who += ' • bot global admin';
+
+    const embed = new EmbedBuilder()
+      .setTitle(`🛡️ ${action}`)
+      .setColor(color)
+      .setDescription(String(details || '—').slice(0, 4000))
+      .addFields({ name: 'Moderator', value: who.slice(0, 1024) })
+      .setTimestamp();
+
+    await thread.send({ embeds: [embed], allowedMentions: { parse: [] } });
+  } catch (err) {
+    console.error('❌ Mod log failed:', err);
+  }
+}
+
+// Shared by /set ... log and `set ... log. Returns { ok, text }.
+async function setupLogThread(guild, channelLike, kind, actor) {
+  const info = LOG_KINDS[kind];
+  if (!info) return { ok: false, text: '❌ Unknown log type.' };
+
+  const channel = channelLike ? await guild.channels.fetch(channelLike.id).catch(() => null) : null;
+  if (!channel || channel.type !== ChannelType.GuildText) {
+    return {
+      ok: false,
+      text: '❌ Use this in a normal text channel (private threads cannot be created inside threads, voice or announcement channels).'
+    };
+  }
+
+  const me = guild.members.me ?? (await guild.members.fetchMe());
+  const perms = channel.permissionsFor(me);
+  const missing = [
+    ['View Channel', PermissionsBitField.Flags.ViewChannel],
+    ['Create Private Threads', PermissionsBitField.Flags.CreatePrivateThreads],
+    ['Send Messages in Threads', PermissionsBitField.Flags.SendMessagesInThreads],
+    ['Manage Threads', PermissionsBitField.Flags.ManageThreads]
+  ]
+    .filter(([, flag]) => !perms?.has(flag))
+    .map(([name]) => name);
+  if (missing.length) {
+    return { ok: false, text: `❌ I am missing these permissions in ${channel}: **${missing.join(', ')}**.` };
+  }
+
+  // Already set up in this channel: reuse the thread instead of making a second one
+  const existing = logConfig[guild.id]?.[kind];
+  if (existing && existing.channelId === channel.id) {
+    const thread = await client.channels.fetch(existing.threadId).catch(() => null);
+    if (thread?.isThread?.()) {
+      if (thread.archived) await thread.setArchived(false).catch(() => {});
+      await thread.members.add(actor.id).catch(() => {});
+      return { ok: true, text: `✅ The ${info.label.toLowerCase()} is already set up: ${thread}. I added you to it.` };
+    }
+  }
+
+  const create = (autoArchiveDuration) =>
+    channel.threads.create({
+      name: info.threadName,
+      type: ChannelType.PrivateThread,
+      autoArchiveDuration,
+      invitable: false,
+      reason: `${info.label} set up by ${actor.username}`
+    });
+
+  let thread;
+  try {
+    thread = await create(ThreadAutoArchiveDuration.OneWeek);
+  } catch {
+    try {
+      thread = await create(ThreadAutoArchiveDuration.OneDay); // the 7-day option can need a higher boost level
+    } catch (err) {
+      console.error(`❌ Could not create the ${kind} log thread:`, err);
+      return { ok: false, text: `❌ I could not create the thread: ${err.message}` };
+    }
+  }
+
+  await thread.members.add(actor.id).catch((err) => console.error('❌ Could not add you to the log thread:', err.message));
+  await thread.send({ content: info.intro, allowedMentions: { parse: [] } }).catch(() => {});
+
+  logConfig[guild.id] = { ...(logConfig[guild.id] ?? {}), [kind]: { channelId: channel.id, threadId: thread.id } };
+  saveLogConfig();
+
+  logMod(guild, actor, `${info.label} enabled`, `Created ${thread} in ${channel}.`);
+
+  let text =
+    `✅ ${info.label} set up: ${thread}\n` +
+    `It records ${info.summary}. Only people added to the thread and members with **Manage Threads** (like admins) can see it. ` +
+    'I added you to it.';
+  if (kind === 'mod' && !me.permissions.has(PermissionsBitField.Flags.ViewAuditLog)) {
+    text +=
+      '\n⚠️ I do not have **View Audit Log**, so I can only log actions done with my own commands, ' +
+      'not bans, kicks, timeouts or deleted messages done in Discord.';
+  }
+  return { ok: true, text };
+}
+
+// Returns the reply text
+async function disableLog(guild, kind, actor) {
+  const info = LOG_KINDS[kind];
+  if (!info || !logConfig[guild.id]?.[kind]) {
+    return `❌ The ${info ? info.label.toLowerCase() : 'log'} is not set up in this server.`;
+  }
+
+  // The mod log writes its own shutdown first, because it cannot afterwards
+  if (kind === 'mod') await logMod(guild, actor, 'Mod log disabled', 'The mod log was turned off.');
+
+  delete logConfig[guild.id][kind];
+  saveLogConfig();
+
+  if (kind === 'confess') logMod(guild, actor, 'Confess log disabled', 'The confess log was turned off.');
+  return `✅ ${info.label} turned off. The old thread is still there, delete it if you do not need it.`;
+}
+
+// Turns a Discord audit log entry into a mod log line (null = not something we log)
+function describeAuditEntry(entry) {
+  const t = entry.target;
+  const who = t?.username ? `${t.username} (ID: ${t.id})` : `ID: ${entry.targetId}`;
+  const reason = entry.reason ? `\nReason: ${entry.reason}` : '';
+
+  switch (entry.action) {
+    case AuditLogEvent.MemberBanAdd:
+      return { action: 'Member banned', details: `${who}${reason}`, color: 0xe74c3c };
+    case AuditLogEvent.MemberBanRemove:
+      return { action: 'Member unbanned', details: `${who}${reason}`, color: 0x2ecc71 };
+    case AuditLogEvent.MemberKick:
+      return { action: 'Member kicked', details: `${who}${reason}`, color: 0xe67e22 };
+    case AuditLogEvent.MemberUpdate: {
+      const change = entry.changes?.find((c) => c.key === 'communication_disabled_until');
+      if (!change) return null; // nickname, roles etc. are not logged
+      if (change.new) {
+        const until = Math.floor(new Date(change.new).getTime() / 1000);
+        return { action: 'Member timed out', details: `${who}\nUntil: <t:${until}:f>${reason}`, color: 0xf1c40f };
+      }
+      return { action: 'Timeout removed', details: `${who}${reason}`, color: 0x2ecc71 };
+    }
+    case AuditLogEvent.MessageDelete: {
+      const where = entry.extra?.channel?.id ? ` in <#${entry.extra.channel.id}>` : '';
+      return {
+        action: 'Messages deleted',
+        details: `${entry.extra?.count ?? 1} message(s) by ${who}${where}`,
+        color: 0x95a5a6
+      };
+    }
+    case AuditLogEvent.MessageBulkDelete:
+      return {
+        action: 'Bulk delete',
+        details: `${entry.extra?.count ?? '?'} messages deleted in <#${entry.targetId}>`,
+        color: 0x95a5a6
+      };
+    default:
+      return null;
+  }
+}
+
+// Bans, kicks, timeouts and deleted messages done in Discord (needs View Audit Log).
+// Actions done by the bot itself are skipped here: the bot logs those itself (for example honeypot kicks),
+// and the bot deleting a confession message must not show up in the mod log.
+client.on(Events.GuildAuditLogEntryCreate, async (entry, guild) => {
+  try {
+    if (!logConfig[guild.id]?.mod) return;
+    if (entry.executorId === client.user?.id) return;
+
+    const info = describeAuditEntry(entry);
+    if (!info) return;
+
+    const moderator = entry.executor ?? `ID: ${entry.executorId}`;
+    await logMod(guild, moderator, info.action, info.details, info.color);
+  } catch (err) {
+    console.error('❌ Audit log entry failed:', err);
+  }
+});
 
 // ---------- Parsing helpers ----------
 // Parses: !akill @user 5  (also works if the amount comes first)
@@ -1210,7 +1505,7 @@ const HELP_PAGES = [
       '`/info` — Shows info about the bot.',
       '`/link` — Shows all the links and private servers. Prefix version: `` `link` ``',
       '`/help` — Shows this list of commands. Prefix version: `` `help` ``',
-      '`/confess message` — Posts your message anonymously. Prefix version: `` `confess [message] `` (also deletes your original and needs Manage Messages).'
+      '`/confess message` — Posts your message anonymously. Prefix version: `` `confess [message] `` (also deletes your original and needs Manage Messages). If an admin turned on the confess log, admins can see who sent it.'
     ]
   },
   {
@@ -1245,7 +1540,10 @@ const HELP_PAGES = [
       '`/rkill user amount` — Removes kills from a member. Prefix version: `` `rkill @user [amount]` ``',
       '`/setscrim` — Posts a scrim announcement (GMT+8, live countdown, scrim ID) and pings the hato role 1 hour before. Prefix version: `` `setscrim [clan] [clan] [formats] [banned styles] [rules] [private server] [time]` ``',
       '`/cancelscrim` — Removes a scrim announcement by its scrim ID. Prefix version: `` `cancelscrim [scrimid]` ``',
-      '`/sethp` — Sets up a honeypot channel: anyone who chats there is DMed, kicked, and has their last 10 minutes of messages deleted. Use `` `sethp` `` in the channel (or `` `sethp #channel` ``), and `` `sethp off` `` to disable it.'
+      '`/sethp` — Sets up a honeypot channel: anyone who chats there is DMed, kicked, and has their last 10 minutes of messages deleted. Use `` `sethp` `` in the channel (or `` `sethp #channel` ``), and `` `sethp off` `` to disable it.',
+      '`/set confess log` — Creates a **private thread** that logs who sent each confession. Only admins (anyone with Manage Threads) and people added to it can see it. Prefix version: `` `set confess log [#channel|off] ``',
+      '`/set mod log` — Creates a **private thread** that logs moderator actions: the bot\'s admin commands, honeypot kicks, and bans, kicks, timeouts and deleted messages done in Discord. Prefix version: `` `set mod log [#channel|off] ``',
+      'Bot **global admins** can use every admin command in every server.'
     ]
   }
 ];
@@ -1299,6 +1597,19 @@ async function sendHelp(send, userId) {
 }
 
 // ---------- Slash command definitions ----------
+// Shared by /set confess log and /set mod log
+const logSubcommand = (s, description) =>
+  s
+    .setName('log')
+    .setDescription(description)
+    .addChannelOption((o) =>
+      o
+        .setName('channel')
+        .setDescription('Channel to create the thread in (defaults to this channel)')
+        .addChannelTypes(ChannelType.GuildText)
+    )
+    .addBooleanOption((o) => o.setName('disable').setDescription('Turn this log off'));
+
 const slashCommands = [
   new SlashCommandBuilder().setName('ping').setDescription('Check if the bot is online'),
   new SlashCommandBuilder().setName('hello').setDescription('The bot greets you'),
@@ -1311,6 +1622,22 @@ const slashCommands = [
     .addStringOption((o) =>
       o.setName('message').setDescription('Your confession (posted anonymously)').setRequired(true).setMaxLength(1000)
     ),
+  new SlashCommandBuilder()
+    .setName('set')
+    .setDescription('Set up bot features (admin only)')
+    .addSubcommandGroup((g) =>
+      g
+        .setName('confess')
+        .setDescription('Confession settings')
+        .addSubcommand((s) => logSubcommand(s, 'Create a private thread that logs who sent each confession'))
+    )
+    .addSubcommandGroup((g) =>
+      g
+        .setName('mod')
+        .setDescription('Moderation settings')
+        .addSubcommand((s) => logSubcommand(s, 'Create a private thread that logs moderator actions'))
+    )
+    .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator),
   new SlashCommandBuilder()
     .setName('gcash')
     .setDescription('Ghost cash: balance, daily, send, leaderboard, coinflip and blackjack')
@@ -1480,15 +1807,18 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
       case 'confess': {
         const text = interaction.options.getString('message', true).trim();
+        let sent;
         try {
           // The bot posts it, so the embed has no author. Discord still shows the
           // "used /confess" line in the channel (see the note in the reply).
-          await interaction.channel.send({ embeds: [buildConfessionEmbed(text)], allowedMentions: { parse: [] } });
+          sent = await interaction.channel.send({ embeds: [buildConfessionEmbed(text)], allowedMentions: { parse: [] } });
         } catch (err) {
           console.error('❌ Confession post failed:', err);
           return interaction.reply(hidden('❌ I could not post your confession in this channel.'));
         }
-        return interaction.reply(hidden('✅ Your confession was posted anonymously.'));
+        await interaction.reply(hidden('✅ Your confession was posted anonymously.'));
+        // If the confess log is on, the author is recorded in its private thread
+        return logConfession(interaction.guild, interaction.user, interaction.channel, sent, text);
       }
 
       case 'help':
@@ -1563,6 +1893,21 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return interaction.reply(result);
       }
 
+      case 'set': {
+        if (!isAdmin(interaction.member)) {
+          return interaction.reply(hidden('❌ Only admins can use this command.'));
+        }
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+        const kind = interaction.options.getSubcommandGroup(); // 'confess' or 'mod'
+        if (interaction.options.getBoolean('disable')) {
+          return interaction.editReply(await disableLog(interaction.guild, kind, interaction.user));
+        }
+        const channel = interaction.options.getChannel('channel') ?? interaction.channel;
+        const result = await setupLogThread(interaction.guild, channel, kind, interaction.user);
+        return interaction.editReply(result.text);
+      }
+
       case 'akill':
       case 'rkill': {
         if (!isAdmin(interaction.member)) {
@@ -1574,9 +1919,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
         if (interaction.commandName === 'akill') {
           const total = addKills(interaction.guildId, target.id, amount);
+          logMod(interaction.guild, interaction.user, 'Kills added', `Added **${amount}** kills to ${userLabel(target)}. Total: **${total}**`);
           return interaction.reply(`✅ Added **${amount}** kills to ${target}. Total: **${total}**`);
         }
         const { removed, total } = removeKills(interaction.guildId, target.id, amount);
+        logMod(interaction.guild, interaction.user, 'Kills removed', `Removed **${removed}** kills from ${userLabel(target)}. Total: **${total}**`);
         return interaction.reply(`✅ Removed **${removed}** kills from ${target}. Total: **${total}**`);
       }
 
@@ -1598,6 +1945,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
         });
 
         if (result.error) return interaction.editReply(result.error);
+        logMod(
+          interaction.guild,
+          interaction.user,
+          'Scrim posted',
+          `Scrim **#${result.id}** (${getGuildScrims(interaction.guildId).scrims[result.id]?.title ?? 'unknown'}) posted in <#${interaction.channelId}>.`
+        );
         return interaction.editReply(
           `✅ Scrim posted. **Scrim ID: ${result.id}** — use \`/cancelscrim\` to remove it.` +
             (result.reminderTooLate
@@ -1615,6 +1968,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const id = interaction.options.getInteger('scrimid', true);
         const scrim = await removeScrim(interaction.guildId, String(id));
         if (!scrim) return interaction.editReply('❌ Scrim not found.');
+        logMod(interaction.guild, interaction.user, 'Scrim cancelled', `Scrim **#${id}** (${scrim.title}) was cancelled and its announcement removed.`);
         return interaction.editReply(`✅ Scrim **#${id}** (${scrim.title}) cancelled and its announcement removed.`);
       }
 
@@ -1625,10 +1979,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
         if (interaction.options.getBoolean('disable')) {
-          return interaction.editReply(disableHoneypot(interaction.guildId));
+          const off = disableHoneypot(interaction.guildId);
+          if (off.startsWith('✅')) logMod(interaction.guild, interaction.user, 'Honeypot disabled', 'The honeypot channel was turned off.');
+          return interaction.editReply(off);
         }
         const channel = interaction.options.getChannel('channel') ?? interaction.channel;
-        return interaction.editReply(await setupHoneypot(interaction.guild, channel));
+        const on = await setupHoneypot(interaction.guild, channel);
+        if (on.startsWith('✅')) logMod(interaction.guild, interaction.user, 'Honeypot enabled', `Honeypot set to <#${channel.id}>.`);
+        return interaction.editReply(on);
       }
     }
   } catch (err) {
@@ -1645,7 +2003,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
 });
 
 // ---------- Confession (shared by `confess and /confess) ----------
-// The embed never includes the author. The bot does not store who sent it.
+// The embed never includes the author. Only if an admin turned on the confess log (/set confess log)
+// is the author recorded, in that private thread.
 const buildConfessionEmbed = (text) =>
   new EmbedBuilder()
     .setTitle('🤫 Anonymous confession')
@@ -1691,7 +2050,7 @@ client.on(Events.MessageCreate, async (message) => {
       return message.reply('❌ I need the **Manage Messages** permission to keep confessions anonymous.');
     }
 
-    // Delete the original first, then post. The bot does not store who sent it.
+    // Delete the original first, then post. The author is only recorded if the confess log is on.
     try {
       await message.delete();
     } catch (err) {
@@ -1699,12 +2058,16 @@ client.on(Events.MessageCreate, async (message) => {
       return message.reply('❌ I could not delete your message, so nothing was posted.');
     }
 
-    await message.channel
+    const sent = await message.channel
       .send({
         embeds: [buildConfessionEmbed(text)],
         allowedMentions: { parse: [] } // no @everyone / @here pings from a confession
       })
-      .catch((err) => console.error('❌ Confession post failed:', err));
+      .catch((err) => {
+        console.error('❌ Confession post failed:', err);
+        return null;
+      });
+    if (sent) await logConfession(message.guild, message.author, message.channel, sent, text);
     return;
   }
 
@@ -1796,6 +2159,7 @@ client.on(Events.MessageCreate, async (message) => {
     }
 
     const total = addKills(message.guild.id, target.id, amount);
+    logMod(message.guild, message.author, 'Kills added', `Added **${amount}** kills to ${userLabel(target)}. Total: **${total}**`);
     return message.reply(`✅ Added **${amount}** kills to ${target}. Total: **${total}**`);
   }
 
@@ -1811,7 +2175,28 @@ client.on(Events.MessageCreate, async (message) => {
     }
 
     const { removed, total } = removeKills(message.guild.id, target.id, amount);
+    logMod(message.guild, message.author, 'Kills removed', `Removed **${removed}** kills from ${userLabel(target)}. Total: **${total}**`);
     return message.reply(`✅ Removed **${removed}** kills from ${target}. Total: **${total}**`);
+  }
+
+  // `set confess log [#channel|off]  and  `set mod log [#channel|off]  (admin only)
+  if (command === '`set') {
+    if (!isAdmin(message.member)) {
+      return message.reply('❌ Only admins can use this command.');
+    }
+
+    const [kind, what, extra] = message.content
+      .trim()
+      .split(/\s+/)
+      .slice(1)
+      .map((a) => a.toLowerCase());
+    if (!['confess', 'mod'].includes(kind) || what !== 'log') {
+      return message.reply('Usage: `` `set confess log [#channel|off] `` or `` `set mod log [#channel|off] ``');
+    }
+    if (extra === 'off') return message.reply(await disableLog(message.guild, kind, message.author));
+
+    const result = await setupLogThread(message.guild, message.mentions.channels.first() ?? message.channel, kind, message.author);
+    return message.reply(result.text);
   }
 
   // !sethp [#channel] / !sethp off (admin only)
@@ -1821,10 +2206,16 @@ client.on(Events.MessageCreate, async (message) => {
     }
 
     const arg = message.content.trim().split(/\s+/)[1]?.toLowerCase();
-    if (arg === 'off') return message.reply(disableHoneypot(message.guild.id));
+    if (arg === 'off') {
+      const off = disableHoneypot(message.guild.id);
+      if (off.startsWith('✅')) logMod(message.guild, message.author, 'Honeypot disabled', 'The honeypot channel was turned off.');
+      return message.reply(off);
+    }
 
     const channel = message.mentions.channels.first() ?? message.channel;
-    return message.reply(await setupHoneypot(message.guild, channel));
+    const on = await setupHoneypot(message.guild, channel);
+    if (on.startsWith('✅')) logMod(message.guild, message.author, 'Honeypot enabled', `Honeypot set to <#${channel.id}>.`);
+    return message.reply(on);
   }
 
   // !setscrim [clan] [clan] [formats] [banned] [rules] [private server] [time]
@@ -1850,6 +2241,12 @@ client.on(Events.MessageCreate, async (message) => {
     });
 
     if (result.error) return message.reply(result.error);
+    logMod(
+      message.guild,
+      message.author,
+      'Scrim posted',
+      `Scrim **#${result.id}** (${getGuildScrims(message.guild.id).scrims[result.id]?.title ?? 'unknown'}) posted in <#${message.channel.id}>.`
+    );
 
     // Keep the channel clean: remove the raw command (needs Manage Messages)
     message.delete().catch(() => {});
@@ -1873,6 +2270,7 @@ client.on(Events.MessageCreate, async (message) => {
     if (!scrim) {
       return message.reply('❌ Scrim not found. Usage: `` `cancelscrim [scrimid]` ``');
     }
+    logMod(message.guild, message.author, 'Scrim cancelled', `Scrim **#${id}** (${scrim.title}) was cancelled and its announcement removed.`);
     return message.reply(`✅ Scrim **#${id}** (${scrim.title}) cancelled and its announcement removed.`);
   }
 });
