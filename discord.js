@@ -2833,8 +2833,8 @@ const HELP_PAGES = [
       '`/marriage [user]` — Shows who someone is married to and since when. Prefix version: `` `marriage [@user] ``',
       '`/family tree [user]` — Shows a family tree as a clean picture with everyone\'s profile picture and name. Prefix version: `` `family [@user] ``',
       '`/family addchild user` / `/family addparent user` / `/family addsibling user` — Adds a child, parent or sibling. They must accept, a child has at most 2 parents, and a parent\'s spouse becomes a parent too. Siblings share a parent: whoever has no parents joins the other one\'s parents. Prefix version: `` `family addchild @user `` / `` `family addparent @user `` / `` `family addsibling @user ``',
-      '`/family remove user` — Asks to remove a parent or child from your family. The other member must **approve** it, then the family tree is updated. Prefix version: `` `family remove @user ``',
-      '`/family removesibling user` — Asks to remove a brother or sister. They must **approve** it, then they leave the parents you share (so you are not siblings anymore) and the family tree is updated. Prefix version: `` `family removesibling @user ``'
+      '`/family remove user` — Removes a parent or child from your family right away (no permission needed) and shows the updated family tree. Prefix version: `` `family remove @user ``',
+      '`/family removesibling user` — Removes a brother or sister right away (no permission needed): they leave the parents you share, so you are not siblings anymore, and the family tree is updated. Prefix version: `` `family removesibling @user ``'
     ]
   },
   {
@@ -3285,11 +3285,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
         if (sub === 'removesibling') {
           const problem = siblingRemoveError(interaction.guild, interaction.user, target);
           if (problem) return interaction.reply(hidden(problem));
+          await interaction.deferReply();
           return startSiblingRemoval(
-            async (payload) => {
-              await interaction.reply(payload);
-              return interaction.fetchReply();
-            },
+            (payload) => interaction.editReply(payload),
             interaction.guild,
             interaction.user,
             target
@@ -3298,11 +3296,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
         if (sub === 'remove') {
           const problem = familyRemoveError(interaction.guild, interaction.user, target);
           if (problem) return interaction.reply(hidden(problem));
+          await interaction.deferReply();
           return startFamilyRemoval(
-            async (payload) => {
-              await interaction.reply(payload);
-              return interaction.fetchReply();
-            },
+            (payload) => interaction.editReply(payload),
             interaction.guild,
             interaction.user,
             target
@@ -4275,9 +4271,6 @@ function familyRemoveError(guild, actor, target) {
   if (target.bot) return '🤖 Bots do not have families, they have source code.';
   const link = findFamilyLink(guild.id, actor.id, target.id);
   if (link.error) return link.error;
-  if (activeProposals.has(actor.id) || activeProposals.has(target.id)) {
-    return '⏳ There is already a request waiting for an answer. Give it a moment!';
-  }
   return null;
 }
 
@@ -4296,49 +4289,25 @@ function applyFamilyRemoval(guildId, parentId, childId) {
   return [...toRemove];
 }
 
-// Removing a family member must be approved by the other member (like adding one).
-function startFamilyRemoval(send, guild, actor, target) {
-  const { parentId, childId } = findFamilyLink(guild.id, actor.id, target.id);
-  const spouseId = getSpouseId(guild.id, parentId);
-  const spouseNote =
-    spouseId && spouseId !== childId && getParents(guild.id, childId).includes(spouseId)
-      ? `\n💍 <@${spouseId}> is married to <@${parentId}>, so they are removed as a parent too.`
-      : '';
-
-  return runConsent(send, {
-    answererId: target.id,
-    lockIds: [actor.id, target.id],
-    title: '✂️ Remove family member',
-    color: 0xe67e22,
-    description: `<@${actor.id}> wants to remove <@${target.id}> from their family.\n<@${parentId}> would no longer be the parent of <@${childId}>.${spouseNote}\n\n**<@${target.id}>, do you agree?** The family only changes if you say yes.`,
-    yesLabel: 'Agree',
-    yesEmoji: '✂️',
-    yesStyle: ButtonStyle.Secondary,
-    noLabel: 'Keep family',
-    noEmoji: '💞',
-    noStyle: ButtonStyle.Success,
-    expiredText: `<@${target.id}> never answered, so nothing changed in the family of <@${actor.id}>.`,
-    noEmbed: simpleEmbed('💞 Still family', 0x2ecc71, `<@${target.id}> chose to stay. The family of <@${actor.id}> stays the same.`),
-    onYes: async () => {
-      const link = findFamilyLink(guild.id, actor.id, target.id);
-      if (link.error) return simpleEmbed('ℹ️ Already removed', 0x95a5a6, 'This family link no longer exists.');
-      const removed = applyFamilyRemoval(guild.id, link.parentId, link.childId);
-      const who = removed.map((id) => `<@${id}>`).join(' & ');
-      const embed = simpleEmbed(
-        '✂️ Family member removed',
-        0x95a5a6,
-        `${who} ${removed.length > 1 ? 'are' : 'is'} no longer ${removed.length > 1 ? 'the parents' : 'the parent'} of <@${link.childId}>.\nThe family tree was updated. 🌳`
-      );
-      // Show the updated family tree right under the confirmation
-      const tree = await buildFamilyTreePayload(guild, actor);
-      return { embeds: [embed, ...(tree.embeds ?? [])], files: tree.files ?? [] };
-    }
-  });
+// Removing a family member happens right away (no permission needed from the other member).
+async function startFamilyRemoval(send, guild, actor, target) {
+  const link = findFamilyLink(guild.id, actor.id, target.id);
+  if (link.error) return send({ content: link.error, allowedMentions: { parse: [] } });
+  const removed = applyFamilyRemoval(guild.id, link.parentId, link.childId);
+  const who = removed.map((id) => `<@${id}>`).join(' & ');
+  const embed = simpleEmbed(
+    '✂️ Family member removed',
+    0x95a5a6,
+    `${who} ${removed.length > 1 ? 'are' : 'is'} no longer ${removed.length > 1 ? 'the parents' : 'the parent'} of <@${link.childId}>.\nThe family tree was updated. 🌳`
+  );
+  // Show the updated family tree right under the confirmation
+  const tree = await buildFamilyTreePayload(guild, actor);
+  return send({ embeds: [embed, ...(tree.embeds ?? [])], files: tree.files ?? [], allowedMentions: { parse: [] } });
 }
 
 // ---- Removing a sibling ----
 // Siblings share a parent, so the member you pick leaves the parents you have in common
-// (the same "remove someone from your family" as /family remove). They must approve it.
+// (the same "remove someone from your family" as /family remove).
 // Returns { error } or { shared } (the parents you have in common).
 function siblingRemovePlan(guildId, actorId, targetId) {
   if (actorId === targetId) return { error: '💀 You cannot remove yourself.' };
@@ -4365,9 +4334,6 @@ function siblingRemoveError(guild, actor, target) {
   if (target.bot) return '🤖 Bots do not have families, they have source code.';
   const plan = siblingRemovePlan(guild.id, actor.id, target.id);
   if (plan.error) return plan.error;
-  if (activeProposals.has(actor.id) || activeProposals.has(target.id)) {
-    return '⏳ There is already a request waiting for an answer. Give it a moment!';
-  }
   return null;
 }
 
@@ -4383,47 +4349,19 @@ function applySiblingRemoval(guildId, actorId, targetId) {
   return { removed: before.filter((p) => !after.includes(p)) };
 }
 
-function startSiblingRemoval(send, guild, actor, target) {
-  const plan = siblingRemovePlan(guild.id, actor.id, target.id);
-  const leaving = siblingLeavingParents(guild.id, target.id, plan.shared);
-  const list = leaving.map((id) => `<@${id}>`).join(' & ');
-  const stays = getParents(guild.id, target.id).filter((p) => !leaving.includes(p));
-  const stayNote = stays.length ? `\n👪 <@${target.id}> stays a child of ${stays.map((id) => `<@${id}>`).join(' & ')}.` : '';
-  const others = new Set(leaving.flatMap((p) => getChildren(guild.id, p)));
-  others.delete(actor.id);
-  others.delete(target.id);
-  const othersNote = others.size
-    ? `\n⚠️ This also ends the sibling link between <@${target.id}> and ${others.size} other ${others.size === 1 ? 'child' : 'children'} of that family.`
-    : '';
-
-  return runConsent(send, {
-    answererId: target.id,
-    lockIds: [actor.id, target.id],
-    title: '✂️ Remove sibling',
-    color: 0xe67e22,
-    description: `<@${actor.id}> wants to remove <@${target.id}> as their sibling.\n<@${target.id}> would no longer be a child of ${list}, so you are not siblings anymore.${stayNote}${othersNote}\n\n**<@${target.id}>, do you agree?** The family only changes if you say yes.`,
-    yesLabel: 'Agree',
-    yesEmoji: '✂️',
-    yesStyle: ButtonStyle.Secondary,
-    noLabel: 'Stay siblings',
-    noEmoji: '💞',
-    noStyle: ButtonStyle.Success,
-    expiredText: `<@${target.id}> never answered, so <@${actor.id}> and <@${target.id}> are still siblings.`,
-    noEmbed: simpleEmbed('💞 Still siblings', 0x2ecc71, `<@${target.id}> chose to stay. <@${actor.id}> and <@${target.id}> are still siblings.`),
-    onYes: async () => {
-      const result = applySiblingRemoval(guild.id, actor.id, target.id); // things may have changed while waiting
-      if (result.error) return simpleEmbed('ℹ️ Already removed', 0x95a5a6, 'You are not siblings anymore.');
-      const who = result.removed.map((id) => `<@${id}>`).join(' & ');
-      const embed = simpleEmbed(
-        '✂️ Sibling removed',
-        0x95a5a6,
-        `<@${target.id}> is no longer a child of ${who}, so <@${actor.id}> and <@${target.id}> are not siblings anymore.\nThe family tree was updated. 🌳`
-      );
-      // Show the updated family tree right under the confirmation
-      const tree = await buildFamilyTreePayload(guild, actor);
-      return { embeds: [embed, ...(tree.embeds ?? [])], files: tree.files ?? [] };
-    }
-  });
+// Removing a sibling happens right away (no permission needed from the other member).
+async function startSiblingRemoval(send, guild, actor, target) {
+  const result = applySiblingRemoval(guild.id, actor.id, target.id);
+  if (result.error) return send({ content: result.error, allowedMentions: { parse: [] } });
+  const who = result.removed.map((id) => `<@${id}>`).join(' & ');
+  const embed = simpleEmbed(
+    '✂️ Sibling removed',
+    0x95a5a6,
+    `<@${target.id}> is no longer a child of ${who}, so <@${actor.id}> and <@${target.id}> are not siblings anymore.\nThe family tree was updated. 🌳`
+  );
+  // Show the updated family tree right under the confirmation
+  const tree = await buildFamilyTreePayload(guild, actor);
+  return send({ embeds: [embed, ...(tree.embeds ?? [])], files: tree.files ?? [], allowedMentions: { parse: [] } });
 }
 
 // Builds the tree starting from `id`, listing children (and their spouses) below it
