@@ -18,7 +18,11 @@ const {
   ComponentType,
   AuditLogEvent,
   Partials,
-  ThreadAutoArchiveDuration
+  ThreadAutoArchiveDuration,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  UserSelectMenuBuilder
 } = require('discord.js');
 const { createCanvas, loadImage } = require('@napi-rs/canvas'); // npm install @napi-rs/canvas
 
@@ -36,6 +40,7 @@ const { createCanvas, loadImage } = require('@napi-rs/canvas'); // npm install @
 //
 // /set confess log and /set mod log create a PRIVATE thread, so the bot needs these permissions in that
 // channel: View Channel, Create Private Threads, Send Messages in Threads and Manage Threads.
+// Custom voice channels (/setvc) need the bot permissions Manage Channels and Move Members.
 // The mod log also records bans, kicks, timeouts and deleted messages done in Discord. For that the bot
 // needs the View Audit Log permission. Restart the bot after updating so the new intent is used.
 
@@ -44,6 +49,7 @@ const client = new Client({
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
+    GatewayIntentBits.GuildVoiceStates, // lets custom voice channels see who joins and leaves a voice channel
     GatewayIntentBits.GuildModeration // lets the mod log see bans, kicks and timeouts (not a privileged intent)
   ],
   // Lets message delete/edit events fire even for messages sent before the bot started
@@ -2794,6 +2800,7 @@ const HELP_PAGES = [
       '`/info` — Shows info about the bot.',
       '`/link` — Shows all the links and private servers. Prefix version: `` `link` ``',
       '`/help` — Shows this list of commands. Prefix version: `` `help` ``',
+      '`/vc ...` — Manage your **custom voice channel** (join the "➕ Create VC" channel to get one): `panel`, `name`, `limit`, `lock`, `unlock`, `hide`, `unhide`, `permit`, `reject`, `kick`, `transfer`, `claim` and `info`. A button panel is also posted in your channel. It deletes itself when everyone leaves.',
       '`/confess message` — Sends your message to the admins. If an admin approves it, it is posted anonymously. Prefix version: `` `confess [message] `` (also deletes your original and needs Manage Messages). Admins can see who wrote it while reviewing.'
     ]
   },
@@ -2846,6 +2853,7 @@ const HELP_PAGES = [
       '`/rkill user amount` — Removes kills from a member. Prefix version: `` `rkill @user [amount]` ``',
       '`/setscrim` — Posts a scrim announcement (GMT+8, live countdown, scrim ID) and pings the hato role 1 hour before. Prefix version: `` `setscrim [clan] [clan] [formats] [banned styles] [rules] [private server] [time]` ``',
       '`/cancelscrim` — Removes a scrim announcement by its scrim ID. Prefix version: `` `cancelscrim [scrimid]` ``',
+      '`/setvc` — Sets up custom voice channels: pick the voice channel people join to get their own VC (or leave it empty and I create one). Use `disable` to turn it off. I need **Manage Channels** and **Move Members**.',
       '`/sethp` — Sets up a honeypot channel: anyone who chats there is DMed, kicked, and has their last 10 minutes of messages deleted. Use `` `sethp` `` in the channel (or `` `sethp #channel` ``), and `` `sethp off` `` to disable it.',
       '`/set confess toggle` — Turns confessions on or off. When turning on you pick ONE channel, and `/confess` only works there (off by default). Prefix version: `` `set confess on #channel `` / `` `set confess off ``',
       '`/set confess log` — Creates the **private thread** where confessions are sent for approval (Approve / Decline buttons, with the author shown). Needed for confessions to work. Only admins (anyone with Manage Threads) and people added to it can see it. Prefix version: `` `set confess log [#channel|off] ``',
@@ -3123,7 +3131,52 @@ const slashCommands = [
         .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement)
     )
     .addBooleanOption((o) => o.setName('disable').setDescription('Turn the honeypot off'))
-    .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator)
+    .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator),
+  new SlashCommandBuilder()
+    .setName('setvc')
+    .setDescription('Set up the "join to create" custom voice channel (admin only)')
+    .addChannelOption((o) =>
+      o
+        .setName('channel')
+        .setDescription('Voice channel people join to get their own VC (leave empty to create one for you)')
+        .addChannelTypes(ChannelType.GuildVoice)
+    )
+    .addBooleanOption((o) => o.setName('disable').setDescription('Turn custom voice channels off'))
+    .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator),
+  new SlashCommandBuilder()
+    .setName('vc')
+    .setDescription('Manage your custom voice channel (you must be in it)')
+    .addSubcommand((s) => s.setName('panel').setDescription('Post the control panel with buttons in your channel'))
+    .addSubcommand((s) =>
+      s
+        .setName('name')
+        .setDescription('Rename your channel')
+        .addStringOption((o) => o.setName('name').setDescription('New name').setRequired(true).setMaxLength(100))
+    )
+    .addSubcommand((s) =>
+      s
+        .setName('limit')
+        .setDescription('Set how many people can join (0 = no limit)')
+        .addIntegerOption((o) => o.setName('amount').setDescription('0 to 99').setRequired(true).setMinValue(0).setMaxValue(99))
+    )
+    .addSubcommand((s) => s.setName('lock').setDescription('Stop new people from joining'))
+    .addSubcommand((s) => s.setName('unlock').setDescription('Let everyone join again'))
+    .addSubcommand((s) => s.setName('hide').setDescription('Hide your channel from everyone else'))
+    .addSubcommand((s) => s.setName('unhide').setDescription('Make your channel visible again'))
+    .addSubcommand((s) =>
+      s.setName('permit').setDescription('Let a member join even when locked or hidden').addUserOption((o) => o.setName('user').setDescription('Member').setRequired(true))
+    )
+    .addSubcommand((s) =>
+      s.setName('reject').setDescription('Block a member from your channel').addUserOption((o) => o.setName('user').setDescription('Member').setRequired(true))
+    )
+    .addSubcommand((s) =>
+      s.setName('kick').setDescription('Remove a member from your channel').addUserOption((o) => o.setName('user').setDescription('Member').setRequired(true))
+    )
+    .addSubcommand((s) =>
+      s.setName('transfer').setDescription('Give your channel to another member in it').addUserOption((o) => o.setName('user').setDescription('Member').setRequired(true))
+    )
+    .addSubcommand((s) => s.setName('claim').setDescription('Take over the channel if the owner left'))
+    .addSubcommand((s) => s.setName('info').setDescription('Shows who owns the channel and its settings'))
 ].map((c) => c.toJSON());
 
 async function registerSlashCommands() {
@@ -3147,6 +3200,7 @@ const hidden = (content) => ({ content, flags: MessageFlags.Ephemeral });
 client.once(Events.ClientReady, (readyClient) => {
   console.log(`✅ Bot is online! Logged in as ${readyClient.user.tag}`);
   registerSlashCommands();
+  cleanupCustomVcs();
   checkScrimReminders();
   setInterval(checkScrimReminders, 30 * 1000);
 });
@@ -3198,6 +3252,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
     if (interaction.isButton() && interaction.customId.startsWith('cfs:')) {
       return handleConfessionReview(interaction);
+    }
+
+    // Custom voice channel panel: buttons, member pickers and pop-ups
+    if ((interaction.isButton() || interaction.isUserSelectMenu() || interaction.isModalSubmit()) && /^vc[mu]?:/.test(interaction.customId)) {
+      return handleCustomVcInteraction(interaction);
     }
 
     if (!interaction.isChatInputCommand()) return;
@@ -3507,6 +3566,45 @@ client.on(Events.InteractionCreate, async (interaction) => {
         if (on.startsWith('✅')) logMod(interaction.guild, interaction.user, 'Honeypot enabled', `Honeypot set to <#${channel.id}>.`);
         return interaction.editReply(on);
       }
+
+      case 'setvc': {
+        if (!isAdmin(interaction.member)) {
+          return interaction.reply(hidden('❌ Only admins can use this command.'));
+        }
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+        if (interaction.options.getBoolean('disable')) {
+          getCvc(interaction.guildId).creatorId = null;
+          saveCustomVc();
+          logMod(interaction.guild, interaction.user, 'Custom voice channels disabled', 'The "Create VC" channel was turned off.');
+          return interaction.editReply('✅ Custom voice channels are off. Existing ones delete themselves when empty.');
+        }
+        const result = await setupCustomVc(interaction.guild, interaction.options.getChannel('channel'));
+        if (result.error) return interaction.editReply(result.error);
+        logMod(interaction.guild, interaction.user, 'Custom voice channels enabled', `Join-to-create channel set to <#${result.creator.id}>.`);
+        return interaction.editReply(`✅ Done! Anyone who joins <#${result.creator.id}> now gets their own voice channel with a control panel.`);
+      }
+
+      case 'vc': {
+        const sub = interaction.options.getSubcommand();
+        const channel = interaction.member.voice?.channel;
+        if (!channel) return interaction.reply(hidden('❌ Join your custom voice channel first.'));
+        await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+        if (sub === 'panel') {
+          const problem = cvcOwnerError(interaction.guild, channel, interaction.user.id);
+          if (problem) return interaction.editReply(problem);
+          await sendCvcPanel(channel, interaction.user.id);
+          return interaction.editReply(`✅ Control panel posted in <#${channel.id}>.`);
+        }
+        const arg =
+          sub === 'name' ? interaction.options.getString('name', true)
+          : sub === 'limit' ? interaction.options.getInteger('amount', true)
+          : ['permit', 'reject', 'kick', 'transfer'].includes(sub) ? interaction.options.getUser('user', true).id
+          : undefined;
+        const text = await cvcRun(interaction.guild, channel, interaction.user.id, sub, arg);
+        return interaction.editReply({ content: text, allowedMentions: { parse: [] } });
+      }
     }
   } catch (err) {
     console.error('❌ Interaction error:', err);
@@ -3519,6 +3617,367 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
     }
   }
+});
+
+// ---------- Custom voice channels ("join to create") ----------
+// An admin picks a "➕ Create VC" channel with /setvc. Whoever joins it gets their own voice channel and becomes its owner.
+// The owner controls it with the button panel posted in the channel's chat, or with /vc ... from anywhere.
+// The channel deletes itself when everyone has left. Needs the bot permissions: Manage Channels and Move Members.
+const CVC_FILE = path.join(__dirname, 'customvc.json');
+
+function loadCustomVc() {
+  try {
+    return JSON.parse(fs.readFileSync(CVC_FILE, 'utf8'));
+  } catch {
+    return {}; // file missing or invalid -> start empty
+  }
+}
+
+function saveCustomVc() {
+  fs.writeFileSync(CVC_FILE, JSON.stringify(customVc, null, 2));
+}
+
+// Structure: { [guildId]: { creatorId, active: { [channelId]: ownerId } } }
+const customVc = loadCustomVc();
+
+function getCvc(guildId) {
+  if (!customVc[guildId]) customVc[guildId] = { creatorId: null, active: {} };
+  if (!customVc[guildId].active) customVc[guildId].active = {};
+  return customVc[guildId];
+}
+
+const cvcCreating = new Set(); // users whose channel is being created right now
+const cvcRenames = new Map(); // channelId -> timestamps of recent renames (Discord allows 2 per 10 minutes)
+const CVC_OWNER_PERMS = { ViewChannel: true, Connect: true, Speak: true, Stream: true };
+
+function cvcPanelPayload(ownerId) {
+  const embed = new EmbedBuilder()
+    .setTitle('🎙️ Your voice channel')
+    .setColor(0x9b59b6)
+    .setDescription(
+      `<@${ownerId}>, this is your channel. Use the buttons below to change it (only the owner can).\n` +
+        '🔒 **Lock** stops new people from joining • 🙈 **Hide** makes it invisible to others\n' +
+        '✅ **Permit** lets a member in even when locked/hidden • ⛔ **Reject** bans a member from it\n' +
+        '👑 **Transfer** gives the channel away • **Claim** takes it if the owner left\n' +
+        'You can also use `/vc` commands from any channel.'
+    );
+  const btn = (id, label, emoji, style = ButtonStyle.Secondary) =>
+    new ButtonBuilder().setCustomId(`vc:${id}`).setLabel(label).setEmoji(emoji).setStyle(style);
+  return {
+    content: `<@${ownerId}>`,
+    embeds: [embed],
+    components: [
+      new ActionRowBuilder().addComponents(
+        btn('lock', 'Lock', '🔒'),
+        btn('unlock', 'Unlock', '🔓'),
+        btn('hide', 'Hide', '🙈'),
+        btn('unhide', 'Unhide', '👁️'),
+        btn('name', 'Rename', '✏️', ButtonStyle.Primary)
+      ),
+      new ActionRowBuilder().addComponents(
+        btn('limit', 'Limit', '👥', ButtonStyle.Primary),
+        btn('permit', 'Permit', '✅'),
+        btn('reject', 'Reject', '⛔'),
+        btn('kick', 'Kick', '👢'),
+        btn('transfer', 'Transfer', '👑')
+      ),
+      new ActionRowBuilder().addComponents(btn('claim', 'Claim', '🚩'), btn('info', 'Info', 'ℹ️'))
+    ],
+    allowedMentions: { users: [ownerId] }
+  };
+}
+
+async function sendCvcPanel(channel, ownerId) {
+  try {
+    await channel.send(cvcPanelPayload(ownerId));
+  } catch (err) {
+    console.error('❌ Could not post the custom VC panel (the bot needs Send Messages in voice channels):', err.message);
+  }
+}
+
+async function removeCustomVc(guild, channel) {
+  const cfg = getCvc(guild.id);
+  delete cfg.active[channel.id];
+  saveCustomVc();
+  cvcRenames.delete(channel.id);
+  await channel.delete('Custom voice channel is empty').catch(() => {});
+}
+
+async function createCustomVc(guild, member, creator) {
+  const cfg = getCvc(guild.id);
+
+  // Already owns a channel? Just send them back to it.
+  const existingId = Object.keys(cfg.active).find((id) => cfg.active[id] === member.id && guild.channels.cache.has(id));
+  if (existingId) {
+    await member.voice.setChannel(existingId).catch(() => {});
+    return;
+  }
+  if (cvcCreating.has(member.id)) return;
+  cvcCreating.add(member.id);
+  try {
+    const channel = await guild.channels.create({
+      name: `${member.displayName}'s VC`.slice(0, 100),
+      type: ChannelType.GuildVoice,
+      parent: creator?.parentId ?? undefined, // same category (and permissions) as the "Create VC" channel
+      reason: `Custom voice channel for ${member.user.tag}`
+    });
+    await channel.permissionOverwrites.edit(member.id, CVC_OWNER_PERMS);
+    cfg.active[channel.id] = member.id;
+    saveCustomVc();
+
+    const moved = await member.voice.setChannel(channel).then(() => true).catch(() => false);
+    if (!moved) return removeCustomVc(guild, channel); // they left before we could move them
+    await sendCvcPanel(channel, member.id);
+  } finally {
+    cvcCreating.delete(member.id);
+  }
+}
+
+// Gives the channel to someone else (the old owner loses their special access)
+async function cvcTransfer(guild, channel, oldOwnerId, newOwnerId) {
+  await channel.permissionOverwrites.delete(oldOwnerId).catch(() => {});
+  await channel.permissionOverwrites.edit(newOwnerId, CVC_OWNER_PERMS);
+  getCvc(guild.id).active[channel.id] = newOwnerId;
+  saveCustomVc();
+}
+
+// Returns an error text when `userId` cannot control this channel, otherwise null
+function cvcOwnerError(guild, channel, userId) {
+  const ownerId = getCvc(guild.id).active[channel?.id];
+  if (!channel || channel.type !== ChannelType.GuildVoice || !ownerId) return '❌ This is not a custom voice channel.';
+  if (ownerId !== userId) {
+    const left = channel.members.has(ownerId) ? '' : ' The owner is not in the channel, so you can use **Claim** (`/vc claim`).';
+    return `❌ Only the owner <@${ownerId}> can do that.${left}`;
+  }
+  return null;
+}
+
+// Runs one action on a custom voice channel and returns the text to show the person.
+// action: lock | unlock | hide | unhide | name | limit | permit | reject | kick | transfer | claim | info
+async function cvcRun(guild, channel, userId, action, arg) {
+  const cfg = getCvc(guild.id);
+  if (!channel || channel.type !== ChannelType.GuildVoice || !cfg.active[channel.id]) return '❌ This is not a custom voice channel.';
+  const ownerId = cfg.active[channel.id];
+  const everyone = guild.roles.everyone.id;
+
+  if (action === 'info') {
+    const ow = channel.permissionOverwrites.cache.get(everyone);
+    return (
+      `ℹ️ **${channel.name}**\n👑 Owner: <@${ownerId}>${channel.members.has(ownerId) ? '' : ' (not in the channel)'}\n` +
+      `👥 Members: ${channel.members.size}${channel.userLimit ? ` / ${channel.userLimit}` : ' (no limit)'}\n` +
+      `${ow?.deny.has('Connect') ? '🔒 Locked' : '🔓 Open'} • ${ow?.deny.has('ViewChannel') ? '🙈 Hidden' : '👁️ Visible'}`
+    );
+  }
+
+  if (action === 'claim') {
+    if (!channel.members.has(userId)) return '❌ Join the voice channel first.';
+    if (ownerId === userId) return '👑 You already own this channel.';
+    if (channel.members.has(ownerId)) return `❌ <@${ownerId}> is still in the channel.`;
+    await cvcTransfer(guild, channel, ownerId, userId);
+    return '👑 You are now the owner of this channel.';
+  }
+
+  if (ownerId !== userId) return cvcOwnerError(guild, channel, userId);
+
+  switch (action) {
+    case 'lock':
+      await channel.permissionOverwrites.edit(everyone, { Connect: false });
+      return '🔒 Channel locked. Nobody new can join unless you **Permit** them.';
+    case 'unlock':
+      await channel.permissionOverwrites.edit(everyone, { Connect: null });
+      return '🔓 Channel unlocked.';
+    case 'hide':
+      await channel.permissionOverwrites.edit(everyone, { ViewChannel: false });
+      return '🙈 Channel hidden. Only you and permitted members can see it.';
+    case 'unhide':
+      await channel.permissionOverwrites.edit(everyone, { ViewChannel: null });
+      return '👁️ Channel visible again.';
+    case 'name': {
+      const name = String(arg ?? '').replace(/\s+/g, ' ').trim().slice(0, 100);
+      if (!name) return '❌ Give the channel a name.';
+      const now = Date.now();
+      const recent = (cvcRenames.get(channel.id) ?? []).filter((t) => now - t < 10 * 60 * 1000);
+      if (recent.length >= 2) {
+        const mins = Math.ceil((recent[0] + 10 * 60 * 1000 - now) / 60000);
+        return `⏳ Discord only allows renaming a channel twice every 10 minutes. Try again in about ${mins} min.`;
+      }
+      recent.push(now);
+      cvcRenames.set(channel.id, recent);
+      await channel.setName(name);
+      return `✏️ Channel renamed to **${name}**.`;
+    }
+    case 'limit': {
+      const n = Number(arg);
+      if (!Number.isInteger(n) || n < 0 || n > 99) return '❌ The limit must be a number from 0 to 99 (0 = no limit).';
+      await channel.setUserLimit(n);
+      return n === 0 ? '👥 User limit removed.' : `👥 User limit set to **${n}**.`;
+    }
+    case 'permit':
+    case 'reject':
+    case 'kick':
+    case 'transfer': {
+      const member = await guild.members.fetch(String(arg)).catch(() => null);
+      if (!member) return '❌ I could not find that member.';
+      if (member.id === userId) return '❌ You cannot do that to yourself.';
+      if (action === 'permit') {
+        await channel.permissionOverwrites.edit(member.id, { ViewChannel: true, Connect: true });
+        return `✅ <@${member.id}> can now see and join your channel.`;
+      }
+      if (action === 'reject') {
+        await channel.permissionOverwrites.edit(member.id, { ViewChannel: false, Connect: false });
+        if (member.voice.channelId === channel.id) await member.voice.disconnect('Rejected from a custom voice channel').catch(() => {});
+        return `⛔ <@${member.id}> can no longer see or join your channel. Use **Permit** to let them back in.`;
+      }
+      if (action === 'kick') {
+        if (member.voice.channelId !== channel.id) return '❌ That member is not in your channel.';
+        await member.voice.disconnect('Kicked from a custom voice channel');
+        return `👢 <@${member.id}> was kicked from the channel (they can rejoin unless you **Reject** them).`;
+      }
+      if (member.user.bot) return '❌ You cannot give the channel to a bot.';
+      if (member.voice.channelId !== channel.id) return '❌ That member must be in your channel to receive it.';
+      await cvcTransfer(guild, channel, userId, member.id);
+      return `👑 <@${member.id}> is now the owner of this channel.`;
+    }
+    default:
+      return '❌ Unknown action.';
+  }
+}
+
+// Panel buttons (vc:), member pickers (vcu:) and rename / limit pop-ups (vcm:). Works on old panels after a restart too.
+async function handleCustomVcInteraction(interaction) {
+  if (!interaction.inGuild()) return;
+  const guild = interaction.guild;
+  const channel = guild.channels.cache.get(interaction.channelId);
+  const id = interaction.customId;
+
+  try {
+    if (interaction.isButton()) {
+      const action = id.slice(3);
+
+      if (['name', 'limit'].includes(action)) {
+        const problem = cvcOwnerError(guild, channel, interaction.user.id);
+        if (problem) return interaction.reply(hidden(problem));
+        const modal = new ModalBuilder()
+          .setCustomId(`vcm:${action}`)
+          .setTitle(action === 'name' ? 'Rename your voice channel' : 'Set the user limit')
+          .addComponents(
+            new ActionRowBuilder().addComponents(
+              new TextInputBuilder()
+                .setCustomId('value')
+                .setLabel(action === 'name' ? 'New channel name' : 'User limit (0 = no limit, max 99)')
+                .setStyle(TextInputStyle.Short)
+                .setRequired(true)
+                .setMaxLength(action === 'name' ? 100 : 2)
+            )
+          );
+        return interaction.showModal(modal);
+      }
+
+      if (['permit', 'reject', 'kick', 'transfer'].includes(action)) {
+        const problem = cvcOwnerError(guild, channel, interaction.user.id);
+        if (problem) return interaction.reply(hidden(problem));
+        const menu = new UserSelectMenuBuilder().setCustomId(`vcu:${action}`).setPlaceholder('Pick a member').setMinValues(1).setMaxValues(1);
+        return interaction.reply({
+          content: { permit: '✅ Who should be allowed in?', reject: '⛔ Who should be rejected?', kick: '👢 Who should be kicked?', transfer: '👑 Who gets the channel?' }[action],
+          components: [new ActionRowBuilder().addComponents(menu)],
+          flags: MessageFlags.Ephemeral
+        });
+      }
+
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      return interaction.editReply(await cvcRun(guild, channel, interaction.user.id, action));
+    }
+
+    if (interaction.isUserSelectMenu()) {
+      await interaction.deferUpdate();
+      const text = await cvcRun(guild, channel, interaction.user.id, id.slice(4), interaction.values[0]);
+      return interaction.editReply({ content: text, components: [], allowedMentions: { parse: [] } });
+    }
+
+    if (interaction.isModalSubmit()) {
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+      const text = await cvcRun(guild, channel, interaction.user.id, id.slice(4), interaction.fields.getTextInputValue('value'));
+      return interaction.editReply({ content: text, allowedMentions: { parse: [] } });
+    }
+  } catch (err) {
+    console.error('❌ Custom VC action failed:', err);
+    const text = '❌ I could not do that. Make sure I have the Manage Channels and Move Members permissions.';
+    if (interaction.deferred || interaction.replied) interaction.editReply({ content: text, components: [] }).catch(() => {});
+    else if (interaction.isRepliable()) interaction.reply(hidden(text)).catch(() => {});
+  }
+}
+
+// /setvc (admin): choose or create the "Create VC" channel
+async function setupCustomVc(guild, creatorChannel) {
+  const me = guild.members.me;
+  const needed = [PermissionsBitField.Flags.ManageChannels, PermissionsBitField.Flags.MoveMembers];
+  if (!me?.permissions.has(needed)) return { error: '❌ I need the **Manage Channels** and **Move Members** permissions to run custom voice channels.' };
+
+  let creator = creatorChannel;
+  if (!creator) {
+    const category = await guild.channels.create({ name: '🎙️ Custom VCs', type: ChannelType.GuildCategory });
+    creator = await guild.channels.create({ name: '➕ Create VC', type: ChannelType.GuildVoice, parent: category.id });
+  }
+  const cfg = getCvc(guild.id);
+  cfg.creatorId = creator.id;
+  saveCustomVc();
+  return { creator };
+}
+
+// On startup: forget channels that no longer exist and delete the ones that are empty
+async function cleanupCustomVcs() {
+  for (const [guildId, cfg] of Object.entries(customVc)) {
+    const guild = client.guilds.cache.get(guildId);
+    if (!guild) continue;
+    let changed = false;
+    for (const id of Object.keys(cfg.active ?? {})) {
+      const ch = await guild.channels.fetch(id).catch(() => null);
+      if (!ch) {
+        delete cfg.active[id];
+        changed = true;
+      } else if (ch.members.size === 0) {
+        await ch.delete('Custom voice channel is empty').catch(() => {});
+        delete cfg.active[id];
+        changed = true;
+      }
+    }
+    if (changed) saveCustomVc();
+  }
+}
+
+client.on(Events.VoiceStateUpdate, async (oldState, newState) => {
+  try {
+    const cfg = customVc[newState.guild.id];
+    if (!cfg || oldState.channelId === newState.channelId) return;
+
+    // Joined the "Create VC" channel -> make their own channel
+    if (cfg.creatorId && newState.channelId === cfg.creatorId && newState.member && !newState.member.user.bot) {
+      await createCustomVc(newState.guild, newState.member, newState.channel);
+    }
+
+    // Left a custom channel -> delete it when it is empty
+    if (oldState.channelId && cfg.active?.[oldState.channelId]) {
+      const ch = newState.guild.channels.cache.get(oldState.channelId);
+      if (!ch) {
+        delete cfg.active[oldState.channelId];
+        saveCustomVc();
+      } else if (ch.members.size === 0) {
+        await removeCustomVc(newState.guild, ch);
+      }
+    }
+  } catch (err) {
+    console.error('❌ Custom VC error (does the bot have Manage Channels and Move Members?):', err);
+  }
+});
+
+// If someone deletes a custom channel (or the "Create VC" channel) by hand, forget it
+client.on(Events.ChannelDelete, (channel) => {
+  const cfg = customVc[channel.guildId];
+  if (!cfg) return;
+  if (cfg.creatorId === channel.id) cfg.creatorId = null;
+  delete cfg.active?.[channel.id];
+  cvcRenames.delete(channel.id);
+  saveCustomVc();
 });
 
 // ---------- Confession (shared by `confess and /confess) ----------
