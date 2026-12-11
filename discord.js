@@ -2833,7 +2833,8 @@ const HELP_PAGES = [
       '`/marriage [user]` — Shows who someone is married to and since when. Prefix version: `` `marriage [@user] ``',
       '`/family tree [user]` — Shows a family tree as a clean picture with everyone\'s profile picture and name. Prefix version: `` `family [@user] ``',
       '`/family addchild user` / `/family addparent user` / `/family addsibling user` — Adds a child, parent or sibling. They must accept, a child has at most 2 parents, and a parent\'s spouse becomes a parent too. Siblings share a parent: whoever has no parents joins the other one\'s parents. Prefix version: `` `family addchild @user `` / `` `family addparent @user `` / `` `family addsibling @user ``',
-      '`/family remove user` — Asks to remove a parent or child from your family. The other member must **approve** it, then the family tree is updated. Prefix version: `` `family remove @user ``'
+      '`/family remove user` — Asks to remove a parent or child from your family. The other member must **approve** it, then the family tree is updated. Prefix version: `` `family remove @user ``',
+      '`/family removesibling user` — Asks to remove a brother or sister. They must **approve** it, then they leave the parents you share (so you are not siblings anymore) and the family tree is updated. Prefix version: `` `family removesibling @user ``'
     ]
   },
   {
@@ -2960,6 +2961,12 @@ const slashCommands = [
         .setName('remove')
         .setDescription('Remove a parent or child from your family')
         .addUserOption((o) => o.setName('user').setDescription('The parent or child to remove').setRequired(true))
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('removesibling')
+        .setDescription('Remove a sibling from your family (they must agree)')
+        .addUserOption((o) => o.setName('user').setDescription('The brother or sister to remove').setRequired(true))
     ),
   new SlashCommandBuilder()
     .setName('marry')
@@ -3274,6 +3281,19 @@ client.on(Events.InteractionCreate, async (interaction) => {
           await interaction.deferReply();
           const payload = await buildFamilyTreePayload(interaction.guild, target ?? interaction.user);
           return interaction.editReply({ ...payload, allowedMentions: { parse: [] } });
+        }
+        if (sub === 'removesibling') {
+          const problem = siblingRemoveError(interaction.guild, interaction.user, target);
+          if (problem) return interaction.reply(hidden(problem));
+          return startSiblingRemoval(
+            async (payload) => {
+              await interaction.reply(payload);
+              return interaction.fetchReply();
+            },
+            interaction.guild,
+            interaction.user,
+            target
+          );
         }
         if (sub === 'remove') {
           const problem = familyRemoveError(interaction.guild, interaction.user, target);
@@ -4182,6 +4202,9 @@ function findFamilyLink(guildId, actorId, targetId) {
   if (actorId === targetId) return { error: '💀 You cannot remove yourself.' };
   if (getParents(guildId, targetId).includes(actorId)) return { parentId: actorId, childId: targetId };
   if (getParents(guildId, actorId).includes(targetId)) return { parentId: targetId, childId: actorId };
+  if (siblingRemovePlan(guildId, actorId, targetId).shared) {
+    return { error: '👫 You two are siblings, not parent and child. Use `/family removesibling` instead.' };
+  }
   return { error: '❌ You and that member are not parent and child.' };
 }
 
@@ -4242,6 +4265,96 @@ function startFamilyRemoval(send, guild, actor, target) {
         '✂️ Family member removed',
         0x95a5a6,
         `${who} ${removed.length > 1 ? 'are' : 'is'} no longer ${removed.length > 1 ? 'the parents' : 'the parent'} of <@${link.childId}>.\nThe family tree was updated. 🌳`
+      );
+      // Show the updated family tree right under the confirmation
+      const tree = await buildFamilyTreePayload(guild, actor);
+      return { embeds: [embed, ...(tree.embeds ?? [])], files: tree.files ?? [] };
+    }
+  });
+}
+
+// ---- Removing a sibling ----
+// Siblings share a parent, so the member you pick leaves the parents you have in common
+// (the same "remove someone from your family" as /family remove). They must approve it.
+// Returns { error } or { shared } (the parents you have in common).
+function siblingRemovePlan(guildId, actorId, targetId) {
+  if (actorId === targetId) return { error: '💀 You cannot remove yourself.' };
+  const mine = getParents(guildId, actorId);
+  const shared = getParents(guildId, targetId).filter((p) => mine.includes(p));
+  if (shared.length === 0) return { error: '❌ You and that member are not siblings.' };
+  return { shared };
+}
+
+// The parents the member would stop being a child of: the shared ones, plus their spouses
+// (a married couple is one family, otherwise the tree would still show them under the same couple)
+function siblingLeavingParents(guildId, targetId, shared) {
+  const parents = getParents(guildId, targetId);
+  const leaving = new Set(shared);
+  for (const p of shared) {
+    const spouseId = getSpouseId(guildId, p);
+    if (spouseId && parents.includes(spouseId)) leaving.add(spouseId);
+  }
+  return [...leaving];
+}
+
+// Returns an error text if this person cannot ask to remove a sibling right now, otherwise null
+function siblingRemoveError(guild, actor, target) {
+  if (target.bot) return '🤖 Bots do not have families, they have source code.';
+  const plan = siblingRemovePlan(guild.id, actor.id, target.id);
+  if (plan.error) return plan.error;
+  if (activeProposals.has(actor.id) || activeProposals.has(target.id)) {
+    return '⏳ There is already a request waiting for an answer. Give it a moment!';
+  }
+  return null;
+}
+
+// Actually removes the sibling. Returns { error } or { removed } (the parents they are no longer a child of).
+function applySiblingRemoval(guildId, actorId, targetId) {
+  const plan = siblingRemovePlan(guildId, actorId, targetId);
+  if (plan.error) return plan;
+  const before = getParents(guildId, targetId);
+  for (const p of plan.shared) {
+    if (getParents(guildId, targetId).includes(p)) applyFamilyRemoval(guildId, p, targetId);
+  }
+  const after = getParents(guildId, targetId);
+  return { removed: before.filter((p) => !after.includes(p)) };
+}
+
+function startSiblingRemoval(send, guild, actor, target) {
+  const plan = siblingRemovePlan(guild.id, actor.id, target.id);
+  const leaving = siblingLeavingParents(guild.id, target.id, plan.shared);
+  const list = leaving.map((id) => `<@${id}>`).join(' & ');
+  const stays = getParents(guild.id, target.id).filter((p) => !leaving.includes(p));
+  const stayNote = stays.length ? `\n👪 <@${target.id}> stays a child of ${stays.map((id) => `<@${id}>`).join(' & ')}.` : '';
+  const others = new Set(leaving.flatMap((p) => getChildren(guild.id, p)));
+  others.delete(actor.id);
+  others.delete(target.id);
+  const othersNote = others.size
+    ? `\n⚠️ This also ends the sibling link between <@${target.id}> and ${others.size} other ${others.size === 1 ? 'child' : 'children'} of that family.`
+    : '';
+
+  return runConsent(send, {
+    answererId: target.id,
+    lockIds: [actor.id, target.id],
+    title: '✂️ Remove sibling',
+    color: 0xe67e22,
+    description: `<@${actor.id}> wants to remove <@${target.id}> as their sibling.\n<@${target.id}> would no longer be a child of ${list}, so you are not siblings anymore.${stayNote}${othersNote}\n\n**<@${target.id}>, do you agree?** The family only changes if you say yes.`,
+    yesLabel: 'Agree',
+    yesEmoji: '✂️',
+    yesStyle: ButtonStyle.Secondary,
+    noLabel: 'Stay siblings',
+    noEmoji: '💞',
+    noStyle: ButtonStyle.Success,
+    expiredText: `<@${target.id}> never answered, so <@${actor.id}> and <@${target.id}> are still siblings.`,
+    noEmbed: simpleEmbed('💞 Still siblings', 0x2ecc71, `<@${target.id}> chose to stay. <@${actor.id}> and <@${target.id}> are still siblings.`),
+    onYes: async () => {
+      const result = applySiblingRemoval(guild.id, actor.id, target.id); // things may have changed while waiting
+      if (result.error) return simpleEmbed('ℹ️ Already removed', 0x95a5a6, 'You are not siblings anymore.');
+      const who = result.removed.map((id) => `<@${id}>`).join(' & ');
+      const embed = simpleEmbed(
+        '✂️ Sibling removed',
+        0x95a5a6,
+        `<@${target.id}> is no longer a child of ${who}, so <@${actor.id}> and <@${target.id}> are not siblings anymore.\nThe family tree was updated. 🌳`
       );
       // Show the updated family tree right under the confirmation
       const tree = await buildFamilyTreePayload(guild, actor);
@@ -4664,7 +4777,7 @@ client.on(Events.MessageCreate, async (message) => {
     return message.reply({ ...result, allowedMentions: { parse: [] } });
   }
 
-  // !family [tree|addchild|addparent|addsibling|remove] [@user]
+  // !family [tree|addchild|addparent|addsibling|remove|removesibling] [@user]
   if (command === '`family') {
     const args = message.content.trim().split(/\s+/).slice(1);
     const sub = args[0]?.toLowerCase();
@@ -4674,8 +4787,13 @@ client.on(Events.MessageCreate, async (message) => {
       const payload = await buildFamilyTreePayload(message.guild, target ?? message.author);
       return message.reply({ ...payload, allowedMentions: { parse: [] } });
     }
-    if (!['addchild', 'addparent', 'addsibling', 'remove'].includes(sub) || !target) {
-      return message.reply('Usage: `` `family [tree] [@user] ``, `` `family addchild @user ``, `` `family addparent @user ``, `` `family addsibling @user `` or `` `family remove @user ``');
+    if (!['addchild', 'addparent', 'addsibling', 'remove', 'removesibling'].includes(sub) || !target) {
+      return message.reply('Usage: `` `family [tree] [@user] ``, `` `family addchild @user ``, `` `family addparent @user ``, `` `family addsibling @user ``, `` `family remove @user `` or `` `family removesibling @user ``');
+    }
+    if (sub === 'removesibling') {
+      const problem = siblingRemoveError(message.guild, message.author, target);
+      if (problem) return message.reply({ content: problem, allowedMentions: { parse: [] } });
+      return startSiblingRemoval((payload) => message.reply(payload), message.guild, message.author, target);
     }
     if (sub === 'remove') {
       const problem = familyRemoveError(message.guild, message.author, target);
