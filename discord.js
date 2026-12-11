@@ -1808,7 +1808,7 @@ const HELP_PAGES = [
       '`/divorce` — Asks your partner for a divorce. The marriage only ends if **they agree**. Prefix version: `` `divorce ``',
       '`/marriage [user]` — Shows who someone is married to and since when. Prefix version: `` `marriage [@user] ``',
       '`/family tree [user]` — Shows a family tree as a clean picture with everyone\'s profile picture and name. Prefix version: `` `family [@user] ``',
-      '`/family addchild user` / `/family addparent user` — Adds a child or parent. They must accept, a child has at most 2 parents, and a parent\'s spouse becomes a parent too. Prefix version: `` `family addchild @user `` / `` `family addparent @user ``',
+      '`/family addchild user` / `/family addparent user` / `/family addsibling user` — Adds a child, parent or sibling. They must accept, a child has at most 2 parents, and a parent\'s spouse becomes a parent too. Siblings share a parent: whoever has no parents joins the other one\'s parents. Prefix version: `` `family addchild @user `` / `` `family addparent @user `` / `` `family addsibling @user ``',
       '`/family remove user` — Asks to remove a parent or child from your family. The other member must **approve** it, then the family tree is updated. Prefix version: `` `family remove @user ``'
     ]
   },
@@ -1924,6 +1924,12 @@ const slashCommands = [
         .setName('addparent')
         .setDescription('Add someone as your parent (they must accept)')
         .addUserOption((o) => o.setName('user').setDescription('Your new parent').setRequired(true))
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('addsibling')
+        .setDescription('Add someone as your sibling (they must accept)')
+        .addUserOption((o) => o.setName('user').setDescription('Your new brother or sister').setRequired(true))
     )
     .addSubcommand((sub) =>
       sub
@@ -2251,7 +2257,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
           );
         }
 
-        const role = sub === 'addchild' ? 'child' : 'parent';
+        const role = sub === 'addchild' ? 'child' : sub === 'addsibling' ? 'sibling' : 'parent';
         const problem = familyRequestError(interaction.guild, interaction.user, target, role);
         if (problem) return interaction.reply(hidden(problem));
         return startFamilyRequest(
@@ -3031,14 +3037,74 @@ function familyError(guildId, parentId, childId) {
   return null;
 }
 
+// Siblings share a parent. So adding a sibling means the one without parents joins the other one's parents.
+// Returns { error } or { joinerId, anchorId, parents } (joiner becomes a child of `parents`).
+function siblingPlan(guildId, actorId, targetId) {
+  if (actorId === targetId) return { error: '💀 You cannot be your own sibling.' };
+  if (getSpouseId(guildId, actorId) === targetId) return { error: '😬 That is your spouse! Married partners cannot be siblings.' };
+
+  const actorParents = getParents(guildId, actorId);
+  const targetParents = getParents(guildId, targetId);
+  if (actorParents.some((p) => targetParents.includes(p))) return { error: '👫 You are already siblings.' };
+  if (isAncestor(guildId, targetId, actorId) || isAncestor(guildId, actorId, targetId)) {
+    return { error: '🌀 One of you is already the other one\'s ancestor, so you cannot be siblings.' };
+  }
+  if (actorParents.length === 0 && targetParents.length === 0) {
+    return { error: '👪 Siblings need a parent in common, and neither of you has a parent yet. Add one first with `/family addparent`.' };
+  }
+  if (actorParents.length > 0 && targetParents.length > 0) {
+    return { error: '👪 You both already have different parents. Use `/family remove` on one side first, then add the sibling.' };
+  }
+
+  const joinerId = actorParents.length > 0 ? targetId : actorId;
+  const anchorId = joinerId === actorId ? targetId : actorId;
+  const parents = getParents(guildId, anchorId);
+  if (parents.some((p) => isAncestor(guildId, joinerId, p) || getSpouseId(guildId, joinerId) === p)) {
+    return { error: '🌀 That would make someone their own ancestor. Families cannot loop!' };
+  }
+  return { joinerId, anchorId, parents };
+}
+
 // role 'child': target becomes the actor's child. role 'parent': target becomes the actor's parent.
+// role 'sibling': target becomes the actor's brother or sister.
 function familyRequestError(guild, actor, target, role) {
   if (target.bot) return '🤖 Bots do not have families, they have source code.';
   if (target.id === actor.id) return '💀 You cannot be your own family member.';
+  if (role === 'sibling') return siblingPlan(guild.id, actor.id, target.id).error ?? null;
   return role === 'child' ? familyError(guild.id, actor.id, target.id) : familyError(guild.id, target.id, actor.id);
 }
 
+function startSiblingRequest(send, guild, actor, target) {
+  const plan = siblingPlan(guild.id, actor.id, target.id);
+  const parentList = plan.parents.map((id) => `<@${id}>`).join(' & ');
+
+  return runConsent(send, {
+    answererId: target.id,
+    title: '🧑‍🤝‍🧑 Family request',
+    color: 0x2ecc71,
+    description: `<@${actor.id}> wants to add <@${target.id}> as their **sibling**.\n👪 <@${plan.joinerId}> will join the family of ${parentList} as their child.\n\n**<@${target.id}>, do you accept?**`,
+    yesLabel: 'Accept',
+    yesEmoji: '💚',
+    noLabel: 'Decline',
+    noEmoji: '✖️',
+    expiredText: `<@${target.id}> never answered <@${actor.id}>.`,
+    noEmbed: simpleEmbed('✖️ Request declined', 0xe74c3c, `<@${target.id}> declined the sibling request from <@${actor.id}>.`),
+    onYes: async () => {
+      const latest = siblingPlan(guild.id, actor.id, target.id); // things may have changed while waiting
+      if (latest.error) return simpleEmbed('ℹ️ Could not add', 0x95a5a6, latest.error);
+      (families[guild.id] ??= {})[latest.joinerId] = [...latest.parents];
+      saveFamilies();
+      return simpleEmbed(
+        '👫 New siblings!',
+        0x2ecc71,
+        `<@${actor.id}> and <@${target.id}> are now siblings. 🎉\n<@${latest.joinerId}> is now a child of ${latest.parents.map((id) => `<@${id}>`).join(' & ')}.\nSee it with \`/family tree\`.`
+      );
+    }
+  });
+}
+
 function startFamilyRequest(send, guild, actor, target, role) {
+  if (role === 'sibling') return startSiblingRequest(send, guild, actor, target);
   const parentId = role === 'child' ? actor.id : target.id;
   const childId = role === 'child' ? target.id : actor.id;
   const toAdd = parentsToAdd(guild.id, parentId, childId);
@@ -3295,7 +3361,7 @@ async function buildFamilyTreePayload(guild, user) {
   if (alone) {
     return {
       embeds: [
-        simpleEmbed(`🌳 ${escapeMd(ownerName)}'s Family Tree`, 0x2ecc71, 'No family yet! Use `/family addchild`, `/family addparent` or `/marry` someone to start one. 💞')
+        simpleEmbed(`🌳 ${escapeMd(ownerName)}'s Family Tree`, 0x2ecc71, 'No family yet! Use `/family addchild`, `/family addparent`, `/family addsibling` or `/marry` someone to start one. 💞')
       ]
     };
   }
@@ -3551,7 +3617,7 @@ client.on(Events.MessageCreate, async (message) => {
     return message.reply({ ...result, allowedMentions: { parse: [] } });
   }
 
-  // !family [tree|addchild|addparent|remove] [@user]
+  // !family [tree|addchild|addparent|addsibling|remove] [@user]
   if (command === '`family') {
     const args = message.content.trim().split(/\s+/).slice(1);
     const sub = args[0]?.toLowerCase();
@@ -3561,8 +3627,8 @@ client.on(Events.MessageCreate, async (message) => {
       const payload = await buildFamilyTreePayload(message.guild, target ?? message.author);
       return message.reply({ ...payload, allowedMentions: { parse: [] } });
     }
-    if (!['addchild', 'addparent', 'remove'].includes(sub) || !target) {
-      return message.reply('Usage: `` `family [tree] [@user] ``, `` `family addchild @user ``, `` `family addparent @user `` or `` `family remove @user ``');
+    if (!['addchild', 'addparent', 'addsibling', 'remove'].includes(sub) || !target) {
+      return message.reply('Usage: `` `family [tree] [@user] ``, `` `family addchild @user ``, `` `family addparent @user ``, `` `family addsibling @user `` or `` `family remove @user ``');
     }
     if (sub === 'remove') {
       const problem = familyRemoveError(message.guild, message.author, target);
@@ -3570,7 +3636,7 @@ client.on(Events.MessageCreate, async (message) => {
       return startFamilyRemoval((payload) => message.reply(payload), message.guild, message.author, target);
     }
 
-    const role = sub === 'addchild' ? 'child' : 'parent';
+    const role = sub === 'addchild' ? 'child' : sub === 'addsibling' ? 'sibling' : 'parent';
     const problem = familyRequestError(message.guild, message.author, target, role);
     if (problem) return message.reply({ content: problem, allowedMentions: { parse: [] } });
     return startFamilyRequest((payload) => message.reply(payload), message.guild, message.author, target, role);
