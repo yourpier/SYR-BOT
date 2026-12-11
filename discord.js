@@ -2829,7 +2829,7 @@ const HELP_PAGES = [
       '`/ship user [other]` — Ships two members and shows their **partner rate**. Leave out the second member to ship with yourself. Use the **Partner / Friendship** buttons to switch to the friendship rate. The same pair always gets the same result. Prefix version: `` `ship @user [@user2] ``',
       '`/randomship [user]` — Ships two random members, or one member you pick with a random one. Prefix version: `` `randomship [@user] ``',
       '`/marry user` — Proposes to someone. They have 2 minutes to press **Yes!** or **No...**. You can only be married to one person, and married couples automatically share one family. Prefix version: `` `marry @user ``',
-      '`/divorce` — Asks your partner for a divorce. The marriage only ends if **they agree**. Prefix version: `` `divorce ``',
+      '`/divorce` — Asks your partner for a divorce. The marriage only ends if **they agree**. Children you only got by marrying (step-children) go back to their own parents; children you added through a family request stay. Prefix version: `` `divorce ``',
       '`/marriage [user]` — Shows who someone is married to and since when. Prefix version: `` `marriage [@user] ``',
       '`/family tree [user]` — Shows a family tree as a clean picture with everyone\'s profile picture and name. Prefix version: `` `family [@user] ``',
       '`/family addchild user` / `/family addparent user` / `/family addsibling user` — Adds a child, parent or sibling. They must accept, a child has at most 2 parents, and a parent\'s spouse becomes a parent too. Siblings share a parent: whoever has no parents joins the other one\'s parents. Prefix version: `` `family addchild @user `` / `` `family addparent @user `` / `` `family addsibling @user ``',
@@ -4022,7 +4022,11 @@ function startDivorce(send, guild, user) {
       const now = getMarriage(guild.id, user.id);
       if (!now || now.partnerId !== partnerId) return simpleEmbed('ℹ️ Already single', 0x95a5a6, 'This marriage already ended.');
       endMarriage(guild.id, user.id);
-      return simpleEmbed('💔 Divorced', 0x7f8c8d, `<@${user.id}> and <@${partnerId}> are no longer married. Time to heal. 🫂`);
+      const ended = endStepParenthood(guild.id, user.id, partnerId);
+      const lines = ended.slice(0, 6).map((l) => `• <@${l.parentId}> is no longer a parent of <@${l.childId}>`);
+      if (ended.length > 6) lines.push(`• ...and ${ended.length - 6} more`);
+      const stepNote = ended.length ? `\n\n👶 These links only existed because of the marriage, so they ended with it:\n${lines.join('\n')}` : '';
+      return simpleEmbed('💔 Divorced', 0x7f8c8d, `<@${user.id}> and <@${partnerId}> are no longer married. Time to heal. 🫂${stepNote}`);
     }
   });
 }
@@ -4043,6 +4047,35 @@ const families = loadFamilies();
 
 function saveFamilies() {
   fs.writeFileSync(FAMILIES_FILE, JSON.stringify(families, null, 2));
+}
+
+// Parents who only became a parent by MARRYING the child's other parent (step-parents). Their link ends with the marriage.
+// Structure: { [guildId]: { [childId]: { [parentId]: spouseId } } }  (parents added with a family request are never listed here)
+const FAMILY_STEPS_FILE = path.join(__dirname, 'family-steps.json');
+
+function loadFamilySteps() {
+  try {
+    return JSON.parse(fs.readFileSync(FAMILY_STEPS_FILE, 'utf8'));
+  } catch {
+    return {};
+  }
+}
+
+const familySteps = loadFamilySteps();
+
+function saveFamilySteps() {
+  fs.writeFileSync(FAMILY_STEPS_FILE, JSON.stringify(familySteps, null, 2));
+}
+
+const isStepLink = (guildId, childId, parentId) => familySteps[guildId]?.[childId]?.[parentId] !== undefined;
+
+// Makes a parent a "real" parent again (no longer tied to a marriage). Returns true if something changed (the caller saves).
+function forgetStep(guildId, childId, parentId) {
+  const steps = familySteps[guildId]?.[childId];
+  if (!steps || steps[parentId] === undefined) return false;
+  delete steps[parentId];
+  if (Object.keys(steps).length === 0) delete familySteps[guildId][childId];
+  return true;
 }
 
 const getParents = (guildId, id) => families[guildId]?.[id] ?? [];
@@ -4070,10 +4103,36 @@ function mergeFamiliesOnMarriage(guildId, idA, idB) {
   for (const [from, to] of [[idA, idB], [idB, idA]]) {
     for (const child of getChildren(guildId, from)) {
       const parents = guildFamilies[child];
-      if (child !== to && !parents.includes(to) && parents.length < 2) parents.push(to);
+      if (child !== to && !parents.includes(to) && parents.length < 2) {
+        parents.push(to);
+        ((familySteps[guildId] ??= {})[child] ??= {})[to] = from; // a step-parent: only for as long as they stay married to `from`
+      }
     }
   }
   saveFamilies();
+  saveFamilySteps();
+}
+
+// When a marriage ends, the step-parent links it created end too (the children go back to their own parents).
+// A child is never left without any parent. Returns the list of { parentId, childId } that ended.
+function endStepParenthood(guildId, idA, idB) {
+  const ended = [];
+  for (const [childId, steps] of Object.entries(familySteps[guildId] ?? {})) {
+    for (const [parentId, viaId] of Object.entries(steps)) {
+      if ((parentId === idA && viaId === idB) || (parentId === idB && viaId === idA)) ended.push({ parentId, childId });
+    }
+  }
+  const result = [];
+  for (const { parentId, childId } of ended) {
+    const parents = getParents(guildId, childId).filter((p) => p !== parentId);
+    forgetStep(guildId, childId, parentId);
+    if (parents.length === 0) continue; // they are the only parent left, so they stay
+    families[guildId][childId] = parents;
+    result.push({ parentId, childId });
+  }
+  saveFamilies();
+  saveFamilySteps();
+  return result;
 }
 
 // The parents that would be added: the chosen parent plus their spouse (married couples are one family)
@@ -4086,7 +4145,7 @@ function parentsToAdd(guildId, parentId, childId) {
 function familyError(guildId, parentId, childId) {
   if (parentId === childId) return '💀 You cannot be your own family member.';
   if (getSpouseId(guildId, parentId) === childId) return '😬 That is your spouse! Married partners are already in the same family.';
-  if (getParents(guildId, childId).includes(parentId)) return '👪 They are already family.';
+  if (getParents(guildId, childId).includes(parentId) && !isStepLink(guildId, childId, parentId)) return '👪 They are already family.';
   if (isAncestor(guildId, childId, parentId)) return '🌀 That would make someone their own ancestor. Families cannot loop!';
 
   const toAdd = parentsToAdd(guildId, parentId, childId);
@@ -4189,8 +4248,11 @@ function startFamilyRequest(send, guild, actor, target, role) {
       const problem = familyError(guild.id, parentId, childId);
       if (problem) return simpleEmbed('ℹ️ Could not add', 0x95a5a6, problem);
       const guildFamilies = (families[guild.id] ??= {});
-      guildFamilies[childId] = [...new Set([...getParents(guild.id, childId), ...parentsToAdd(guild.id, parentId, childId)])];
+      const newParents = parentsToAdd(guild.id, parentId, childId);
+      guildFamilies[childId] = [...new Set([...getParents(guild.id, childId), ...newParents])];
       saveFamilies();
+      // chosen on purpose (a step-parent adopting counts too), so this no longer ends with a divorce
+      if (newParents.map((p) => forgetStep(guild.id, childId, p)).some(Boolean)) saveFamilySteps();
       const who = parentsToAdd(guild.id, parentId, childId).map((id) => `<@${id}>`).join(' & ');
       return simpleEmbed('👨‍👩‍👧 The family grows!', 0x2ecc71, `${who} ${toAdd.length > 1 ? 'are' : 'is'} now ${toAdd.length > 1 ? 'the parents' : 'the parent'} of <@${childId}>. 🎉\nSee it with \`/family tree\`.`);
     }
@@ -4230,6 +4292,7 @@ function applyFamilyRemoval(guildId, parentId, childId) {
   if (parents.length === 0) delete families[guildId]?.[childId];
   else families[guildId][childId] = parents;
   saveFamilies();
+  if ([...toRemove].map((p) => forgetStep(guildId, childId, p)).some(Boolean)) saveFamilySteps();
   return [...toRemove];
 }
 
@@ -4366,12 +4429,27 @@ function startSiblingRemoval(send, guild, actor, target) {
 // Builds the tree starting from `id`, listing children (and their spouses) below it
 function buildFamilyNode(guildId, id, depth, seen, budget) {
   seen.add(id);
-  const spouseId = getSpouseId(guildId, id);
+  let spouseId = getSpouseId(guildId, id);
+  let partnerKind = 'spouse';
+
+  // Not married (anymore)? Then show the other parent of their children instead, so a child never looks like it has one parent
+  if (!spouseId) {
+    const counts = new Map();
+    for (const kid of getChildren(guildId, id)) {
+      for (const p of getParents(guildId, kid)) if (p !== id) counts.set(p, (counts.get(p) ?? 0) + 1);
+    }
+    const best = [...counts.entries()].sort((a, b) => b[1] - a[1])[0];
+    if (best && !seen.has(best[0])) {
+      spouseId = best[0];
+      partnerKind = 'coparent';
+    }
+  }
   if (spouseId) seen.add(spouseId);
-  const node = { id, spouseId, children: [] };
+  const node = { id, spouseId, partnerKind, children: [] };
   if (depth >= 5) return node;
 
-  const kids = new Set([...getChildren(guildId, id), ...(spouseId ? getChildren(guildId, spouseId) : [])]);
+  // a married couple is one family; an unmarried co-parent only shares the children they have with this person
+  const kids = new Set([...getChildren(guildId, id), ...(spouseId && partnerKind === 'spouse' ? getChildren(guildId, spouseId) : [])]);
   for (const kid of kids) {
     if (seen.has(kid)) continue;
     if (budget.left <= 0) {
@@ -4379,7 +4457,10 @@ function buildFamilyNode(guildId, id, depth, seen, budget) {
       break;
     }
     budget.left--;
-    node.children.push(buildFamilyNode(guildId, kid, depth + 1, seen, budget));
+    const child = buildFamilyNode(guildId, kid, depth + 1, seen, budget);
+    // the child's other parent is not the one shown next to this person (e.g. an ex): say so under the child's name
+    child.extraParentId = getParents(guildId, kid).find((p) => p !== id && p !== spouseId) ?? null;
+    node.children.push(child);
   }
   return node;
 }
@@ -4441,7 +4522,7 @@ function drawHeart(ctx, cx, cy, size, color) {
   ctx.fill();
 }
 
-function drawPerson(ctx, cx, top, person, highlight) {
+function drawPerson(ctx, cx, top, person, highlight, caption) {
   const r = TREE.avatar / 2;
   const cy = top + r;
 
@@ -4474,6 +4555,11 @@ function drawPerson(ctx, cx, top, person, highlight) {
   ctx.textAlign = 'center';
   ctx.textBaseline = 'alphabetic';
   ctx.fillText(fitText(ctx, person.name, TREE.slot - 16), cx, top + TREE.avatar + 34);
+  if (caption) {
+    ctx.fillStyle = '#a0707f';
+    ctx.font = `15px ${TREE_FONT}`;
+    ctx.fillText(fitText(ctx, caption, TREE.slot - 6), cx, top + TREE.avatar + 55);
+  }
 }
 
 async function buildFamilyTreePayload(guild, user) {
@@ -4495,6 +4581,7 @@ async function buildFamilyTreePayload(guild, user) {
   const collect = (n) => {
     ids.add(n.id);
     if (n.spouseId) ids.add(n.spouseId);
+    if (n.extraParentId) ids.add(n.extraParentId);
     n.children.forEach(collect);
   };
   collect(root);
@@ -4553,14 +4640,17 @@ async function buildFamilyTreePayload(guild, user) {
     const avatarMid = n.y + TREE.avatar / 2;
     if (n.spouseId) {
       const half = (TREE.slot + TREE.coupleGap) / 2;
+      ctx.setLineDash(n.partnerKind === 'coparent' ? [9, 7] : []); // dashed = not married (anymore)
       ctx.beginPath();
       ctx.moveTo(n.x - half, avatarMid);
       ctx.lineTo(n.x + half, avatarMid);
       ctx.stroke();
+      ctx.setLineDash([]);
     }
     if (n.children.length) {
-      const fromY = n.spouseId ? avatarMid + 10 : n.y + TREE.avatar + 46;
-      const midY = n.y + TREE.avatar + 70;
+      const capOff = !n.spouseId && n.extraParentId ? 22 : 0; // a single person with a caption under the name: start the line lower
+      const fromY = n.spouseId ? avatarMid + (n.partnerKind === 'coparent' ? 0 : 10) : n.y + TREE.avatar + 46 + capOff;
+      const midY = n.y + TREE.avatar + 70 + capOff;
       const childTop = (c) => c.y - 6;
       ctx.beginPath();
       ctx.moveTo(n.x, fromY);
@@ -4579,18 +4669,21 @@ async function buildFamilyTreePayload(guild, user) {
   drawLines(root);
 
   const drawNode = (n) => {
+    const caption = n.extraParentId ? `also child of ${people.get(n.extraParentId)?.name ?? 'someone'}` : null;
     if (n.spouseId) {
       const half = (TREE.slot + TREE.coupleGap) / 2;
-      drawPerson(ctx, n.x - half, n.y, people.get(n.id), n.id === user.id);
+      drawPerson(ctx, n.x - half, n.y, people.get(n.id), n.id === user.id, caption);
       drawPerson(ctx, n.x + half, n.y, people.get(n.spouseId), n.spouseId === user.id);
-      const my = n.y + TREE.avatar / 2;
-      ctx.beginPath();
-      ctx.arc(n.x, my, 15, 0, Math.PI * 2);
-      ctx.fillStyle = TREE_BG;
-      ctx.fill();
-      drawHeart(ctx, n.x, my, 22, '#e0527d');
+      if (n.partnerKind === 'spouse') {
+        const my = n.y + TREE.avatar / 2;
+        ctx.beginPath();
+        ctx.arc(n.x, my, 15, 0, Math.PI * 2);
+        ctx.fillStyle = TREE_BG;
+        ctx.fill();
+        drawHeart(ctx, n.x, my, 22, '#e0527d');
+      }
     } else {
-      drawPerson(ctx, n.x, n.y, people.get(n.id), n.id === user.id);
+      drawPerson(ctx, n.x, n.y, people.get(n.id), n.id === user.id, caption);
     }
     n.children.forEach(drawNode);
   };
