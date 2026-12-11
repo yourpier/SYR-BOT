@@ -4429,21 +4429,9 @@ function startSiblingRemoval(send, guild, actor, target) {
 // Builds the tree starting from `id`, listing children (and their spouses) below it
 function buildFamilyNode(guildId, id, depth, seen, budget) {
   seen.add(id);
-  let spouseId = getSpouseId(guildId, id);
-  let partnerKind = 'spouse';
+  const spouseId = getSpouseId(guildId, id); // only a real spouse is shown next to someone (no dashed "ex / co-parent" partner)
+  const partnerKind = 'spouse';
 
-  // Not married (anymore)? Then show the other parent of their children instead, so a child never looks like it has one parent
-  if (!spouseId) {
-    const counts = new Map();
-    for (const kid of getChildren(guildId, id)) {
-      for (const p of getParents(guildId, kid)) if (p !== id) counts.set(p, (counts.get(p) ?? 0) + 1);
-    }
-    const best = [...counts.entries()].sort((a, b) => b[1] - a[1])[0];
-    if (best && !seen.has(best[0])) {
-      spouseId = best[0];
-      partnerKind = 'coparent';
-    }
-  }
   if (spouseId) seen.add(spouseId);
   const node = { id, spouseId, partnerKind, children: [] };
   if (depth >= 5) return node;
