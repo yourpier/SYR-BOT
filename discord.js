@@ -2789,87 +2789,190 @@ function buildLinkEmbed() {
 }
 
 // ---------- Help (one page per category, switch with the buttons) ----------
+// Each command: cmd (a string or a list of strings), desc, and optionally prefix (the `-prefix version) and extra notes.
 const HELP_PAGES = [
   {
     label: 'General',
     emoji: '📘',
     color: 0x3498db,
-    lines: [
-      '`/ping` — Check if the bot is online.',
-      '`/hello` — The bot greets you.',
-      '`/info` — Shows info about the bot.',
-      '`/link` — Shows all the links and private servers. Prefix version: `` `link` ``',
-      '`/help` — Shows this list of commands. Prefix version: `` `help` ``',
-      '`/vc ...` — Manage your **custom voice channel** (join the "➕ Create VC" channel to get one): `panel`, `name`, `limit`, `lock`, `unlock`, `hide`, `unhide`, `permit`, `reject`, `kick`, `transfer`, `claim` and `info`. A button panel is also posted in your channel. It deletes itself when everyone leaves.',
-      '`/confess message` — Sends your message to the admins. If an admin approves it, it is posted anonymously. Prefix version: `` `confess [message] `` (also deletes your original and needs Manage Messages). Admins can see who wrote it while reviewing.'
+    subtitle: 'The basics, confessions and custom voice channels.',
+    commands: [
+      { cmd: '`/ping`', desc: 'Check if the bot is online.' },
+      { cmd: '`/hello`', desc: 'The bot greets you.' },
+      { cmd: '`/info`', desc: 'Shows info about the bot.' },
+      { cmd: '`/link`', desc: 'Shows all the links and private servers.', prefix: 'link' },
+      { cmd: '`/help`', desc: 'Shows this list of commands.', prefix: 'help' },
+      {
+        cmd: '`/confess message`',
+        desc: 'Sends your message to the admins. If an admin approves it, it is posted **anonymously**. Admins can see who wrote it while reviewing.',
+        prefix: 'confess [message]',
+        note: 'The prefix version also deletes your original message (needs Manage Messages).'
+      },
+      {
+        cmd: '`/vc ...`',
+        desc: 'Manage your **custom voice channel**. Join the **➕ Create VC** channel to get your own, and a button panel is posted in it. It deletes itself when everyone leaves.',
+        note: 'Options: `panel` `name` `limit` `lock` `unlock` `hide` `unhide` `permit` `reject` `kick` `transfer` `claim` `info`'
+      }
     ]
   },
   {
     label: 'Ranking',
     emoji: '🏆',
     color: 0xf1c40f,
-    lines: [
-      '`/ranks` — Shows the top 10 members by kills for Hato, with buttons to switch between the Hato and Ogarasu rankings. Members with the same kills share the same place. Prefix version: `` `ranks` ``',
-      '`/ranks user` — Shows a rank card with that member\'s profile picture, kills and rank number within their role. Prefix version: `` `ranks @user` ``'
+    subtitle: 'Kill rankings for Hato and Ogarasu.',
+    commands: [
+      {
+        cmd: '`/ranks`',
+        desc: 'Shows the top 10 members by kills, with buttons to switch between **Hato** and **Ogarasu**. Members with the same kills share the same place.',
+        prefix: 'ranks'
+      },
+      {
+        cmd: '`/ranks user`',
+        desc: "Shows a rank card with that member's profile picture, kills and rank number within their role.",
+        prefix: 'ranks @user'
+      }
     ]
   },
   {
     label: 'Ghost Cash',
     emoji: '👻',
     color: CASH_COLOR,
-    lines: [
-      '`` `gcash` `` — Shows your Ghost cash balance (`` `gcash @user` `` for someone else).',
-      '`` `gc daily` `` — Claim **500** Ghost cash. Resets every 00:00 GMT+8.',
-      '`` `gc send @user amount` `` — Give Ghost cash to another member.',
-      '`` `gc lb` `` — Shows the Ghost cash leaderboard (also `` `gcash leaderboard` ``).',
-      '`` `gc cf amount [heads/tails]` `` (or `` `gc coinflip` ``) — 50/50 coinflip with an animation. Pick a side (default heads). Win and you get **2x** your bet, lose and it is gone.',
-      '`` `gc blackjack amount` `` (or `` `gc bj amount` ``) — Beat the dealer with the Hit / Stand buttons. Win and you get **2.5x** your bet, lose and it is gone. A tie returns your bet.',
-      '`` `gc slots amount` `` (or `` `gc slot amount` ``) — Spin the slot machine with an animated GIF. Get **3 matching symbols** and you win **3x** your bet, otherwise the bet is gone.',
-      'All of these also work as `/gcash balance`, `daily`, `send`, `leaderboard`, `coinflip`, `blackjack` and `slots`.'
-    ]
+    subtitle: 'Earn Ghost cash, send it to friends and gamble it away.',
+    commands: [
+      { cmd: '`` `gcash [@user]` ``', desc: 'Shows your Ghost cash balance, or the balance of someone else.' },
+      { cmd: '`` `gc daily` ``', desc: 'Claim **500** Ghost cash. Resets every 00:00 GMT+8.' },
+      { cmd: '`` `gc send @user amount` ``', desc: 'Give Ghost cash to another member.' },
+      { cmd: '`` `gc lb` ``', desc: 'Shows the Ghost cash leaderboard. Also works as `` `gcash leaderboard` ``.' },
+      {
+        cmd: '`` `gc cf amount [heads/tails]` ``',
+        desc: '50/50 coinflip with an animation. Pick a side (default heads). Win and you get **2x** your bet, lose and it is gone.',
+        note: 'Also works as `` `gc coinflip` ``.'
+      },
+      {
+        cmd: '`` `gc bj amount` ``',
+        desc: 'Beat the dealer with the **Hit / Stand** buttons. Win and you get **2.5x** your bet, lose and it is gone. A tie returns your bet.',
+        note: 'Also works as `` `gc blackjack` ``.'
+      },
+      {
+        cmd: '`` `gc slots amount` ``',
+        desc: 'Spin the slot machine with an animated GIF. Get **3 matching symbols** and you win **3x** your bet, otherwise the bet is gone.',
+        note: 'Also works as `` `gc slot` ``.'
+      }
+    ],
+    footer: 'All of these also work as slash commands: `/gcash balance`, `daily`, `send`, `leaderboard`, `coinflip`, `blackjack` and `slots`.'
   },
   {
     label: 'Fun',
     emoji: '💘',
     color: 0xff69b4,
-    lines: [
-      '`/ship user [other]` — Ships two members and shows their **partner rate**. Leave out the second member to ship with yourself. Use the **Partner / Friendship** buttons to switch to the friendship rate. The same pair always gets the same result. Prefix version: `` `ship @user [@user2] ``',
-      '`/randomship [user]` — Ships two random members, or one member you pick with a random one. Prefix version: `` `randomship [@user] ``',
-      '`/marry user` — Proposes to someone. They have 2 minutes to press **Yes!** or **No...**. You can only be married to one person, and married couples automatically share one family. Prefix version: `` `marry @user ``',
-      '`/divorce` — Asks your partner for a divorce. The marriage only ends if **they agree**. Children you only got by marrying (step-children) go back to their own parents; children you added through a family request stay. Prefix version: `` `divorce ``',
-      '`/marriage [user]` — Shows who someone is married to and since when. Prefix version: `` `marriage [@user] ``',
-      '`/family tree [user]` — Shows a family tree as a clean picture with everyone\'s profile picture and name. Prefix version: `` `family [@user] ``',
-      '`/family addchild user` / `/family addparent user` / `/family addsibling user` — Adds a child, parent or sibling. They must accept, a child has at most 2 parents, and a parent\'s spouse becomes a parent too. Siblings share a parent: whoever has no parents joins the other one\'s parents. Prefix version: `` `family addchild @user `` / `` `family addparent @user `` / `` `family addsibling @user ``',
-      '`/family remove user` — Removes a parent or child from your family right away (no permission needed) and shows the updated family tree. Prefix version: `` `family remove @user ``',
-      '`/family removesibling user` — Removes a brother or sister right away (no permission needed): they leave the parents you share, so you are not siblings anymore, and the family tree is updated. Prefix version: `` `family removesibling @user ``'
+    subtitle: 'Ships, marriages and family trees.',
+    commands: [
+      {
+        cmd: '`/ship user [other]`',
+        desc: 'Ships two members and shows their **partner rate**. Leave out the second member to ship with yourself. Use the **Partner / Friendship** buttons to switch. The same pair always gets the same result.',
+        prefix: 'ship @user [@user2]'
+      },
+      {
+        cmd: '`/randomship [user]`',
+        desc: 'Ships two random members, or one member you pick with a random one.',
+        prefix: 'randomship [@user]'
+      },
+      {
+        cmd: '`/marry user`',
+        desc: 'Proposes to someone. They have 2 minutes to press **Yes!** or **No...**. You can only be married to one person, and married couples automatically share one family.',
+        prefix: 'marry @user'
+      },
+      {
+        cmd: '`/divorce`',
+        desc: 'Asks your partner for a divorce. The marriage only ends if **they agree**. Step-children go back to their own parents; children you added through a family request stay.',
+        prefix: 'divorce'
+      },
+      { cmd: '`/marriage [user]`', desc: 'Shows who someone is married to and since when.', prefix: 'marriage [@user]' },
+      {
+        cmd: '`/family tree [user]`',
+        desc: "Shows a family tree as a clean picture with everyone's profile picture and name.",
+        prefix: 'family [@user]'
+      },
+      {
+        cmd: ['`/family addchild user`', '`/family addparent user`', '`/family addsibling user`'],
+        desc: 'Adds a child, parent or sibling. They must **accept**. A child has at most 2 parents, and a parent\'s spouse becomes a parent too. Siblings share a parent: whoever has no parents joins the other one\'s parents.',
+        prefix: 'family addchild @user'
+      },
+      {
+        cmd: '`/family remove user`',
+        desc: 'Removes a parent or child from your family **right away** (no permission needed) and shows the updated tree.',
+        prefix: 'family remove @user'
+      },
+      {
+        cmd: '`/family removesibling user`',
+        desc: 'Removes a brother or sister **right away**: they leave the parents you share, so you are not siblings anymore.',
+        prefix: 'family removesibling @user'
+      }
     ]
   },
   {
     label: 'Admin only',
     emoji: '🛡️',
     color: 0xe74c3c,
-    lines: [
-      '`/akill user amount` — Adds kills to a member. Prefix version: `` `akill @user [amount]` ``',
-      '`/rkill user amount` — Removes kills from a member. Prefix version: `` `rkill @user [amount]` ``',
-      '`/setscrim` — Posts a scrim announcement (GMT+8, live countdown, scrim ID) and pings the hato role 1 hour before. Prefix version: `` `setscrim [clan] [clan] [formats] [banned styles] [rules] [private server] [time]` ``',
-      '`/cancelscrim` — Removes a scrim announcement by its scrim ID. Prefix version: `` `cancelscrim [scrimid]` ``',
-      '`/setvc` — Sets up custom voice channels: pick the voice channel people join to get their own VC (or leave it empty and I create one). Use `disable` to turn it off. I need **Manage Channels** and **Move Members**.',
-      '`/sethp` — Sets up a honeypot channel: anyone who chats there is DMed, kicked, and has their last 10 minutes of messages deleted. Use `` `sethp` `` in the channel (or `` `sethp #channel` ``), and `` `sethp off` `` to disable it.',
-      '`/set confess toggle` — Turns confessions on or off. When turning on you pick ONE channel, and `/confess` only works there (off by default). Prefix version: `` `set confess on #channel `` / `` `set confess off ``',
-      '`/set confess log` — Creates the **private thread** where confessions are sent for approval (Approve / Decline buttons, with the author shown). Needed for confessions to work. Only admins (anyone with Manage Threads) and people added to it can see it. Prefix version: `` `set confess log [#channel|off] ``',
-      '`/set mod log` — Creates a **private thread** that logs moderator actions: the bot\'s admin commands, honeypot kicks, and bans, kicks, timeouts and deleted messages done in Discord. Prefix version: `` `set mod log [#channel|off] ``',
-      'Bot **global admins** can use every admin command in every server.'
-    ]
+    subtitle: 'Only admins can use these.',
+    commands: [
+      { cmd: '`/akill user amount`', desc: 'Adds kills to a member.', prefix: 'akill @user [amount]' },
+      { cmd: '`/rkill user amount`', desc: 'Removes kills from a member.', prefix: 'rkill @user [amount]' },
+      {
+        cmd: '`/setscrim`',
+        desc: 'Posts a scrim announcement (GMT+8, live countdown, scrim ID) and pings the hato role 1 hour before.',
+        prefix: 'setscrim [clan] [clan] [formats] [banned styles] [rules] [private server] [time]'
+      },
+      { cmd: '`/cancelscrim`', desc: 'Removes a scrim announcement by its scrim ID.', prefix: 'cancelscrim [scrimid]' },
+      {
+        cmd: '`/setvc`',
+        desc: 'Sets up custom voice channels: pick the voice channel people join to get their own VC, or leave it empty and I create one. Use `disable` to turn it off.',
+        note: 'I need **Manage Channels** and **Move Members**.'
+      },
+      {
+        cmd: '`/sethp`',
+        desc: 'Sets up a honeypot channel: anyone who chats there is DMed, kicked, and has their last 10 minutes of messages deleted.',
+        prefix: ['sethp', 'sethp #channel', 'sethp off']
+      },
+      {
+        cmd: '`/set confess toggle`',
+        desc: 'Turns confessions on or off. When turning on you pick **one** channel, and `/confess` only works there (off by default).',
+        prefix: ['set confess on #channel', 'set confess off']
+      },
+      {
+        cmd: '`/set confess log`',
+        desc: 'Creates the **private thread** where confessions are sent for approval (Approve / Decline buttons, with the author shown). Needed for confessions to work. Only admins (anyone with Manage Threads) and people added to it can see it.',
+        prefix: 'set confess log [#channel|off]'
+      },
+      {
+        cmd: '`/set mod log`',
+        desc: "Creates a **private thread** that logs moderator actions: the bot's admin commands, honeypot kicks, and bans, kicks, timeouts and deleted messages done in Discord.",
+        prefix: 'set mod log [#channel|off]'
+      }
+    ],
+    footer: 'Bot **global admins** can use every admin command in every server.'
   }
 ];
 
+const HELP_SPACER = '\n\u200b\n'; // blank line with a little extra room between commands
+
 function buildHelpPage(index) {
   const page = HELP_PAGES[index];
+  const blocks = page.commands.map((c) => {
+    const titles = (Array.isArray(c.cmd) ? c.cmd : [c.cmd]).map((t) => `**${t}**`).join('\n');
+    const prefixes = c.prefix ? (Array.isArray(c.prefix) ? c.prefix : [c.prefix]) : [];
+    let text = `${titles}\n${c.desc}`;
+    if (prefixes.length) text += `\n*Prefix:* ${prefixes.map((p) => `\`\` \`${p}\` \`\``).join('  •  ')}`;
+    if (c.note) text += `\n*${c.note}*`;
+    return text;
+  });
+  const description =
+    `${page.subtitle}\nEvery command works as a slash command (\`/\`) or with the \`\` \` \`\` prefix.` +
+    `${HELP_SPACER}${blocks.join(HELP_SPACER)}` +
+    (page.footer ? `${HELP_SPACER}${page.footer}` : '');
   return new EmbedBuilder()
     .setTitle(`📖 Syr Commands — ${page.label} ${page.emoji}`)
-    .setDescription(
-      `Every command works as a slash command (\`/\`) or with the \`\` \` \`\` prefix.\n\n${page.lines.join('\n')}`
-    )
+    .setDescription(description.slice(0, 4096))
     .setColor(page.color)
     .setFooter({ text: `Page ${index + 1}/${HELP_PAGES.length} • ${page.label}` });
 }
