@@ -2834,7 +2834,8 @@ const HELP_PAGES = [
       {
         cmd: '`/ranks war`',
         desc: 'Shows the **war log**: one war per page with the standing of every match (10 v 10, 7 v 7, 5 v 5...), overall score, win or lose, MVP and date. The newest war is page 1 and the oldest is the last page.',
-        prefix: 'ranks war'
+        prefix: ['ranks war', 'ranks war overall'],
+        note: 'Press the **📊 Overall** button (or use `/ranks war overall:True`) for a short summary: your **W-L record**, **win rate**, **W/L ratio**, most MVPs, and just the win/lose and MVP of every war.'
       }
     ]
   },
@@ -3196,7 +3197,12 @@ const slashCommands = [
         .setDescription("Shows a member's rank card")
         .addUserOption((o) => o.setName('user').setDescription('Member').setRequired(true))
     )
-    .addSubcommand((s) => s.setName('war').setDescription('Shows the war log (newest war first, one war per page)'))
+    .addSubcommand((s) =>
+      s
+        .setName('war')
+        .setDescription('Shows the war log (newest war first, one war per page)')
+        .addBooleanOption((o) => o.setName('overall').setDescription('Show the overall summary (W-L, win rate, MVPs) instead'))
+    )
     .addSubcommand((s) =>
       s
         .setName('addwar')
@@ -3382,6 +3388,18 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
 
     // Hato / Ogarasu buttons under the ranking (anyone can switch; works on old messages too)
+    if (interaction.isButton() && interaction.customId.startsWith('wov:') && interaction.inGuild()) {
+      try {
+        const [, kind, pageText] = interaction.customId.split(':');
+        const page = kind === 'log' ? buildWarPage(interaction.guildId, 0) : buildWarOverview(interaction.guildId, Number(pageText) || 0);
+        if (!page) return interaction.deferUpdate();
+        return await interaction.update(page);
+      } catch (err) {
+        console.error('❌ War overview button failed:', err);
+        return;
+      }
+    }
+
     if (interaction.isButton() && interaction.customId.startsWith('war:') && interaction.inGuild()) {
       try {
         const warId = Number(interaction.customId.split(':')[2]);
@@ -3549,7 +3567,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const rankSub = interaction.options.getSubcommand();
 
         if (rankSub === 'war') {
-          const page = buildWarPage(interaction.guildId, 0);
+          const page = interaction.options.getBoolean('overall') ? buildWarOverview(interaction.guildId, 0) : buildWarPage(interaction.guildId, 0);
           if (!page) return interaction.reply(hidden('📭 There are no wars in the war log yet. An admin can add one with `/ranks addwar`.'));
           return interaction.reply(page);
         }
@@ -3896,6 +3914,67 @@ function todayText() {
   return new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Manila', year: 'numeric', month: 'long', day: 'numeric' }).format(new Date());
 }
 
+// Total score of a war and who won it (SYR wins when it has more rounds in total)
+function warOutcome(w) {
+  const matches = warMatches(w);
+  const syr = matches.reduce((sum, m) => sum + m.syr, 0);
+  const enemy = matches.reduce((sum, m) => sum + m.enemy, 0);
+  return { syr, enemy, kind: syr > enemy ? 'win' : syr < enemy ? 'lose' : 'draw' };
+}
+
+const WAR_OVERVIEW_PER_PAGE = 10;
+
+// Summary page: record (W-L), win rate, and one short entry per war with only the result and the MVP.
+function buildWarOverview(guildId, page = 0) {
+  const list = sortedWars(guildId); // newest first
+  if (!list.length) return null;
+
+  let wins = 0;
+  let losses = 0;
+  let draws = 0;
+  const mvpCount = new Map();
+  for (const w of list) {
+    const { kind } = warOutcome(w);
+    if (kind === 'win') wins++;
+    else if (kind === 'lose') losses++;
+    else draws++;
+    mvpCount.set(w.mvpId, (mvpCount.get(w.mvpId) ?? 0) + 1);
+  }
+  const winRate = Math.round((wins / list.length) * 1000) / 10; // draws count as wars played
+  const ratio = losses === 0 ? (wins === 0 ? '0.00' : '∞ (no losses)') : (wins / losses).toFixed(2);
+  const [topMvpId, topMvpCount] = [...mvpCount.entries()].sort((a, b) => b[1] - a[1])[0];
+
+  const pages = Math.ceil(list.length / WAR_OVERVIEW_PER_PAGE);
+  const p = Math.min(Math.max(page, 0), pages - 1);
+  const lines = list.slice(p * WAR_OVERVIEW_PER_PAGE, (p + 1) * WAR_OVERVIEW_PER_PAGE).map((w) => {
+    const { kind } = warOutcome(w);
+    const icon = kind === 'win' ? '🏆' : kind === 'lose' ? '💀' : '🤝';
+    const word = kind === 'win' ? 'Win' : kind === 'lose' ? 'Lose' : 'Draw';
+    return `${icon} **#${w.id}** vs ${w.enemy}\n${word} • ⭐ <@${w.mvpId}> (${w.takedowns})`;
+  });
+
+  const sp = '\n\u200b\n';
+  const stats =
+    `**Record (W-L)**\n${wins} - ${losses}${draws ? `  •  ${draws} draw${draws === 1 ? '' : 's'}` : ''}${sp}` +
+    `**Win rate**\n${winRate}%${sp}` +
+    `**W/L ratio**\n${ratio}${sp}` +
+    `**Most MVPs**\n<@${topMvpId}> — ${topMvpCount} time${topMvpCount === 1 ? '' : 's'}`;
+
+  const embed = new EmbedBuilder()
+    .setTitle('📊 SYR War Overview')
+    .setDescription(`${stats}${sp}**Wars** (newest first)${sp}${lines.join(sp)}`.slice(0, 4096))
+    .setColor(0x5865f2)
+    .setFooter({ text: `Page ${p + 1}/${pages} • ${list.length} war${list.length === 1 ? '' : 's'}` });
+
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`wov:prev:${Math.max(p - 1, 0)}`).setLabel('◀ Newer').setStyle(ButtonStyle.Secondary).setDisabled(p === 0),
+    new ButtonBuilder().setCustomId('wov:page').setLabel(`${p + 1}/${pages}`).setStyle(ButtonStyle.Primary).setDisabled(true),
+    new ButtonBuilder().setCustomId(`wov:next:${Math.min(p + 1, pages - 1)}`).setLabel('Older ▶').setStyle(ButtonStyle.Secondary).setDisabled(p === pages - 1),
+    new ButtonBuilder().setCustomId('wov:log:0').setLabel('War log').setEmoji('⚔️').setStyle(ButtonStyle.Success)
+  );
+  return { embeds: [embed], components: [row], allowedMentions: { parse: [] } };
+}
+
 // One war per page. index 0 = newest war.
 function buildWarPage(guildId, index = 0, withButtons = true) {
   const list = sortedWars(guildId);
@@ -3935,7 +4014,10 @@ function buildWarPage(guildId, index = 0, withButtons = true) {
     btn('next', 'Older ▶', Math.min(i + 1, list.length - 1), i === list.length - 1),
     btn('last', '⏭', list.length - 1, i === list.length - 1) // oldest
   );
-  return { embeds: [embed], components: [row], allowedMentions: { parse: [] } };
+  const overallRow = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId('wov:open:0').setLabel('Overall').setEmoji('📊').setStyle(ButtonStyle.Success)
+  );
+  return { embeds: [embed], components: [row, overallRow], allowedMentions: { parse: [] } };
 }
 
 // ---------- Custom voice channels ("join to create") ----------
@@ -5613,8 +5695,9 @@ client.on(Events.MessageCreate, async (message) => {
   // !ranks command (everyone)
   if (command === '`ranks') {
     // `ranks war -> the war log (newest war first, one war per page)
-    if (message.content.trim().split(/\s+/)[1]?.toLowerCase() === 'war') {
-      const page = buildWarPage(message.guild.id, 0);
+    const prefixParts = message.content.trim().toLowerCase().split(/\s+/);
+    if (prefixParts[1] === 'war') {
+      const page = prefixParts[2] === 'overall' ? buildWarOverview(message.guild.id, 0) : buildWarPage(message.guild.id, 0);
       if (!page) return message.reply('📭 There are no wars in the war log yet. An admin can add one with `/ranks addwar`.');
       return message.reply(page);
     }
