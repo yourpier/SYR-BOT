@@ -2923,7 +2923,7 @@ const HELP_PAGES = [
     commands: [
       {
         cmd: '`/ranks addwar`',
-        desc: 'Adds a war to the war log: the enemy clan, the **versus and standing of each match**, the MVP and their takedowns, and an optional date (default: today). The war ID counts up by itself, and the overall score and win/lose are worked out for you.',
+        desc: 'Adds a war to the war log: the enemy clan, the **versus and standing of each match**, the MVP and their takedowns, an optional date (default: today) and an optional **caption** shown at the top of the war page. The war ID counts up by itself, and the overall score and win/lose are worked out for you.',
         note: 'Write each match like `10v10 2-0`. Use `match1` to `match5` for wars with more than one match (for example `10v10 2-0` and `5v5 2-1`), or just `7v7 1-0` for a single match.'
       },
       {
@@ -3210,6 +3210,7 @@ const slashCommands = [
         .addStringOption((o) => o.setName('match4').setDescription('Fourth match if there was one').setMaxLength(30))
         .addStringOption((o) => o.setName('match5').setDescription('Fifth match if there was one').setMaxLength(30))
         .addStringOption((o) => o.setName('date').setDescription('Date of the war (default: today)').setMaxLength(40))
+        .addStringOption((o) => o.setName('caption').setDescription('Optional note shown on the war page').setMaxLength(300))
     )
     .addSubcommand((s) =>
       s
@@ -3586,6 +3587,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
             mvpId: mvp.id,
             takedowns: interaction.options.getInteger('takedowns', true),
             date: interaction.options.getString('date')?.trim() || todayText(),
+            caption: interaction.options.getString('caption')?.trim() || null,
             addedBy: interaction.user.id
           });
           logMod(interaction.guild, interaction.user, 'War added', `Added war **#${war.id}** against **${war.enemy}**.`);
@@ -3839,7 +3841,7 @@ function saveWars() {
   fs.writeFileSync(WARS_FILE, JSON.stringify(warData, null, 2));
 }
 
-// Structure: { [guildId]: { nextId, wars: { [id]: { id, enemy, matches: [{ a, b, syr, enemy }], mvpId, takedowns, date } } } }
+// Structure: { [guildId]: { nextId, wars: { [id]: { id, enemy, matches: [{ a, b, syr, enemy }], mvpId, takedowns, date, caption } } } }
 const warData = loadWars();
 
 function getGuildWars(guildId) {
@@ -3908,6 +3910,7 @@ function buildWarPage(guildId, index = 0, withButtons = true) {
 
   const sp = '\n\u200b\n'; // blank line with a bit of extra room
   const description = [
+    ...(w.caption ? [`💬 *${w.caption}*`] : []), // optional caption, shown at the top
     ...matches.map((m) => `**${m.a} v ${m.b}**\n${m.syr} - ${m.enemy}`),
     `**Overall score**\n${syr} - ${enemy}`,
     `**${result.text}**`,
