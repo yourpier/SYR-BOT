@@ -2833,7 +2833,7 @@ const HELP_PAGES = [
       },
       {
         cmd: '`/ranks war`',
-        desc: 'Shows the **war log**: one war per page with the 10 v 10 and 5 v 5 standings, overall score, win or lose, MVP and date. The newest war is page 1 and the oldest is the last page.',
+        desc: 'Shows the **war log**: one war per page with the standing of every match (10 v 10, 7 v 7, 5 v 5...), overall score, win or lose, MVP and date. The newest war is page 1 and the oldest is the last page.',
         prefix: 'ranks war'
       }
     ]
@@ -2923,7 +2923,12 @@ const HELP_PAGES = [
     commands: [
       {
         cmd: '`/ranks addwar`',
-        desc: 'Adds a war to the war log: enemy clan, the 10 v 10 and 5 v 5 standings, the MVP and their takedowns, and an optional date (default: today). The war ID counts up by itself, and the overall score and win/lose are worked out for you.'
+        desc: 'Adds a war to the war log: the enemy clan, the **versus and standing of each match**, the MVP and their takedowns, and an optional date (default: today). The war ID counts up by itself, and the overall score and win/lose are worked out for you.',
+        note: 'Write each match like `10v10 2-0`. Use `match1` to `match5` for wars with more than one match (for example `10v10 2-0` and `5v5 2-1`), or just `7v7 1-0` for a single match.'
+      },
+      {
+        cmd: '`/ranks deletewar war_id`',
+        desc: 'Deletes a war from the war log using its **war ID** (shown at the bottom of each war page). IDs are never reused.'
       },
       { cmd: '`/akill user amount`', desc: 'Adds kills to a member.', prefix: 'akill @user [amount]' },
       { cmd: '`/rkill user amount`', desc: 'Removes kills from a member.', prefix: 'rkill @user [amount]' },
@@ -3197,13 +3202,20 @@ const slashCommands = [
         .setName('addwar')
         .setDescription('Adds a war to the war log (admin only)')
         .addStringOption((o) => o.setName('enemy').setDescription('Enemy clan name').setRequired(true).setMaxLength(50))
-        .addIntegerOption((o) => o.setName('syr_10v10').setDescription('SYR standing in the 10 v 10').setRequired(true).setMinValue(0).setMaxValue(999))
-        .addIntegerOption((o) => o.setName('enemy_10v10').setDescription('Enemy standing in the 10 v 10').setRequired(true).setMinValue(0).setMaxValue(999))
-        .addIntegerOption((o) => o.setName('syr_5v5').setDescription('SYR standing in the 5 v 5').setRequired(true).setMinValue(0).setMaxValue(999))
-        .addIntegerOption((o) => o.setName('enemy_5v5').setDescription('Enemy standing in the 5 v 5').setRequired(true).setMinValue(0).setMaxValue(999))
+        .addStringOption((o) => o.setName('match1').setDescription('Versus and standing, like: 10v10 2-0  (or 7v7 1-0, 5v5 2-3)').setRequired(true).setMaxLength(30))
         .addUserOption((o) => o.setName('mvp').setDescription('MVP player').setRequired(true))
         .addIntegerOption((o) => o.setName('takedowns').setDescription("The MVP's takedowns").setRequired(true).setMinValue(0).setMaxValue(9999))
+        .addStringOption((o) => o.setName('match2').setDescription('Second match if there was one, like: 5v5 2-1').setMaxLength(30))
+        .addStringOption((o) => o.setName('match3').setDescription('Third match if there was one, like: 3v3 1-0').setMaxLength(30))
+        .addStringOption((o) => o.setName('match4').setDescription('Fourth match if there was one').setMaxLength(30))
+        .addStringOption((o) => o.setName('match5').setDescription('Fifth match if there was one').setMaxLength(30))
         .addStringOption((o) => o.setName('date').setDescription('Date of the war (default: today)').setMaxLength(40))
+    )
+    .addSubcommand((s) =>
+      s
+        .setName('deletewar')
+        .setDescription('Deletes a war from the war log by its war ID (admin only)')
+        .addIntegerOption((o) => o.setName('war_id').setDescription('The war ID shown on the war page').setRequired(true).setMinValue(1))
     ),
   new SlashCommandBuilder()
     .setName('akill')
@@ -3541,18 +3553,36 @@ client.on(Events.InteractionCreate, async (interaction) => {
           return interaction.reply(page);
         }
 
+        if (rankSub === 'deletewar') {
+          if (!isAdmin(interaction.member)) return interaction.reply(hidden('❌ Only admins can delete wars.'));
+          const warId = interaction.options.getInteger('war_id', true);
+          const war = deleteWar(interaction.guildId, warId);
+          if (!war) return interaction.reply(hidden(`❌ I could not find a war with ID **#${warId}**. Check the war ID at the bottom of the war page.`));
+          logMod(interaction.guild, interaction.user, 'War deleted', `Deleted war **#${war.id}** against **${war.enemy}**.`);
+          return interaction.reply(`🗑️ War **#${war.id}** against **${war.enemy}** was deleted from the war log.`);
+        }
+
         if (rankSub === 'addwar') {
           if (!isAdmin(interaction.member)) return interaction.reply(hidden('❌ Only admins can add wars.'));
           const mvp = interaction.options.getUser('mvp', true);
           if (mvp.bot) return interaction.reply(hidden('❌ The MVP must be a real member, not a bot.'));
           const enemy = interaction.options.getString('enemy', true).trim();
           if (!enemy) return interaction.reply(hidden('❌ Give the enemy clan a name.'));
+          const matches = [];
+          for (let n = 1; n <= 5; n++) {
+            const text = interaction.options.getString(`match${n}`);
+            if (!text) continue;
+            const match = parseWarMatch(text);
+            if (!match) {
+              return interaction.reply(
+                hidden(`❌ I could not read **match${n}** (\`${text}\`). Write the versus and the standing like \`10v10 2-0\`, \`7v7 1-0\` or \`5v5 2-3\`.`)
+              );
+            }
+            matches.push(match);
+          }
           const war = addWar(interaction.guildId, {
             enemy,
-            tenSyr: interaction.options.getInteger('syr_10v10', true),
-            tenEnemy: interaction.options.getInteger('enemy_10v10', true),
-            fiveSyr: interaction.options.getInteger('syr_5v5', true),
-            fiveEnemy: interaction.options.getInteger('enemy_5v5', true),
+            matches,
             mvpId: mvp.id,
             takedowns: interaction.options.getInteger('takedowns', true),
             date: interaction.options.getString('date')?.trim() || todayText(),
@@ -3809,12 +3839,22 @@ function saveWars() {
   fs.writeFileSync(WARS_FILE, JSON.stringify(warData, null, 2));
 }
 
-// Structure: { [guildId]: { nextId, wars: { [id]: { id, enemy, tenSyr, tenEnemy, fiveSyr, fiveEnemy, mvpId, takedowns, date } } } }
+// Structure: { [guildId]: { nextId, wars: { [id]: { id, enemy, matches: [{ a, b, syr, enemy }], mvpId, takedowns, date } } } }
 const warData = loadWars();
 
 function getGuildWars(guildId) {
   if (!warData[guildId]) warData[guildId] = { nextId: 1, wars: {} };
   return warData[guildId];
+}
+
+// Removes one war by its id (ids are never reused, so the next new war still gets a fresh number)
+function deleteWar(guildId, id) {
+  const guildWars = getGuildWars(guildId);
+  const war = guildWars.wars[id];
+  if (!war) return null;
+  delete guildWars.wars[id];
+  saveWars();
+  return war;
 }
 
 // Newest war first (page 1), oldest war last
@@ -3830,6 +3870,26 @@ function addWar(guildId, war) {
   return guildWars.wars[id];
 }
 
+// Reads text like "10v10 2-0", "7v7 | 1-0" or "5 v 5: 2-3" -> { a: 10, b: 10, syr: 2, enemy: 0 } (null if it cannot be read)
+function parseWarMatch(text) {
+  const m = String(text)
+    .trim()
+    .match(/^(\d{1,2})\s*(?:v|vs|x)\s*(\d{1,2})\s*[|:,]?\s*(\d{1,3})\s*[-–:]\s*(\d{1,3})$/i);
+  if (!m) return null;
+  const [a, b, syr, enemy] = m.slice(1).map(Number);
+  if (a < 1 || b < 1) return null;
+  return { a, b, syr, enemy };
+}
+
+// The matches of a war. Wars saved by the older version (fixed 10 v 10 and 5 v 5) are converted on the fly.
+function warMatches(w) {
+  if (Array.isArray(w.matches)) return w.matches;
+  return [
+    { a: 10, b: 10, syr: w.tenSyr ?? 0, enemy: w.tenEnemy ?? 0 },
+    { a: 5, b: 5, syr: w.fiveSyr ?? 0, enemy: w.fiveEnemy ?? 0 }
+  ];
+}
+
 function todayText() {
   return new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Manila', year: 'numeric', month: 'long', day: 'numeric' }).format(new Date());
 }
@@ -3841,14 +3901,14 @@ function buildWarPage(guildId, index = 0, withButtons = true) {
   const i = Math.min(Math.max(index, 0), list.length - 1);
   const w = list[i];
 
-  const syr = w.tenSyr + w.fiveSyr;
-  const enemy = w.tenEnemy + w.fiveEnemy;
+  const matches = warMatches(w);
+  const syr = matches.reduce((sum, m) => sum + m.syr, 0);
+  const enemy = matches.reduce((sum, m) => sum + m.enemy, 0);
   const result = syr > enemy ? { text: '🏆 SYR Win', color: 0x2ecc71 } : syr < enemy ? { text: '💀 SYR Lose', color: 0xe74c3c } : { text: '🤝 Draw', color: 0xf1c40f };
 
   const sp = '\n\u200b\n'; // blank line with a bit of extra room
   const description = [
-    `**10 v 10**\n${w.tenSyr} - ${w.tenEnemy}`,
-    `**5 v 5**\n${w.fiveSyr} - ${w.fiveEnemy}`,
+    ...matches.map((m) => `**${m.a} v ${m.b}**\n${m.syr} - ${m.enemy}`),
     `**Overall score**\n${syr} - ${enemy}`,
     `**${result.text}**`,
     `⭐ **MVP Player:** <@${w.mvpId}> — **${w.takedowns}** takedown${w.takedowns === 1 ? '' : 's'}`,
