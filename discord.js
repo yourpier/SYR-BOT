@@ -2822,14 +2822,19 @@ const HELP_PAGES = [
     subtitle: 'Kill rankings for Hato and Ogarasu.',
     commands: [
       {
-        cmd: '`/ranks`',
+        cmd: '`/ranks list`',
         desc: 'Shows the top 10 members by kills, with buttons to switch between **Hato** and **Ogarasu**. Members with the same kills share the same place.',
         prefix: 'ranks'
       },
       {
-        cmd: '`/ranks user`',
+        cmd: '`/ranks user member`',
         desc: "Shows a rank card with that member's profile picture, kills and rank number within their role.",
         prefix: 'ranks @user'
+      },
+      {
+        cmd: '`/ranks war`',
+        desc: 'Shows the **war log**: one war per page with the 10 v 10 and 5 v 5 standings, overall score, win or lose, MVP and date. The newest war is page 1 and the oldest is the last page.',
+        prefix: 'ranks war'
       }
     ]
   },
@@ -2916,6 +2921,10 @@ const HELP_PAGES = [
     color: 0xe74c3c,
     subtitle: 'Only admins can use these.',
     commands: [
+      {
+        cmd: '`/ranks addwar`',
+        desc: 'Adds a war to the war log: enemy clan, the 10 v 10 and 5 v 5 standings, the MVP and their takedowns, and an optional date (default: today). The war ID counts up by itself, and the overall score and win/lose are worked out for you.'
+      },
       { cmd: '`/akill user amount`', desc: 'Adds kills to a member.', prefix: 'akill @user [amount]' },
       { cmd: '`/rkill user amount`', desc: 'Removes kills from a member.', prefix: 'rkill @user [amount]' },
       {
@@ -3174,8 +3183,28 @@ const slashCommands = [
     ),
   new SlashCommandBuilder()
     .setName('ranks')
-    .setDescription('Shows the top 10 Hato and Ogarasu members by kills, or one member\'s rank card')
-    .addUserOption((o) => o.setName('user').setDescription('Show this member\'s rank card instead')),
+    .setDescription('Rankings, rank cards and the war log')
+    .addSubcommand((s) => s.setName('list').setDescription('Shows the top 10 Hato and Ogarasu members by kills'))
+    .addSubcommand((s) =>
+      s
+        .setName('user')
+        .setDescription("Shows a member's rank card")
+        .addUserOption((o) => o.setName('user').setDescription('Member').setRequired(true))
+    )
+    .addSubcommand((s) => s.setName('war').setDescription('Shows the war log (newest war first, one war per page)'))
+    .addSubcommand((s) =>
+      s
+        .setName('addwar')
+        .setDescription('Adds a war to the war log (admin only)')
+        .addStringOption((o) => o.setName('enemy').setDescription('Enemy clan name').setRequired(true).setMaxLength(50))
+        .addIntegerOption((o) => o.setName('syr_10v10').setDescription('SYR standing in the 10 v 10').setRequired(true).setMinValue(0).setMaxValue(999))
+        .addIntegerOption((o) => o.setName('enemy_10v10').setDescription('Enemy standing in the 10 v 10').setRequired(true).setMinValue(0).setMaxValue(999))
+        .addIntegerOption((o) => o.setName('syr_5v5').setDescription('SYR standing in the 5 v 5').setRequired(true).setMinValue(0).setMaxValue(999))
+        .addIntegerOption((o) => o.setName('enemy_5v5').setDescription('Enemy standing in the 5 v 5').setRequired(true).setMinValue(0).setMaxValue(999))
+        .addUserOption((o) => o.setName('mvp').setDescription('MVP player').setRequired(true))
+        .addIntegerOption((o) => o.setName('takedowns').setDescription("The MVP's takedowns").setRequired(true).setMinValue(0).setMaxValue(9999))
+        .addStringOption((o) => o.setName('date').setDescription('Date of the war (default: today)').setMaxLength(40))
+    ),
   new SlashCommandBuilder()
     .setName('akill')
     .setDescription('Add kills to a member on the ranking (admin only)')
@@ -3340,6 +3369,19 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
 
     // Hato / Ogarasu buttons under the ranking (anyone can switch; works on old messages too)
+    if (interaction.isButton() && interaction.customId.startsWith('war:') && interaction.inGuild()) {
+      try {
+        const warId = Number(interaction.customId.split(':')[2]);
+        const index = sortedWars(interaction.guildId).findIndex((w) => w.id === warId);
+        const page = buildWarPage(interaction.guildId, index === -1 ? 0 : index);
+        if (!page) return interaction.deferUpdate();
+        return await interaction.update(page);
+      } catch (err) {
+        console.error('❌ War page button failed:', err);
+        return;
+      }
+    }
+
     if (interaction.isButton() && interaction.customId.startsWith('rk:') && interaction.inGuild()) {
       try {
         await interaction.deferUpdate();
@@ -3491,7 +3533,37 @@ client.on(Events.InteractionCreate, async (interaction) => {
         return interaction.reply({ embeds: [buildLinkEmbed()] });
 
       case 'ranks': {
-        const target = interaction.options.getUser('user');
+        const rankSub = interaction.options.getSubcommand();
+
+        if (rankSub === 'war') {
+          const page = buildWarPage(interaction.guildId, 0);
+          if (!page) return interaction.reply(hidden('📭 There are no wars in the war log yet. An admin can add one with `/ranks addwar`.'));
+          return interaction.reply(page);
+        }
+
+        if (rankSub === 'addwar') {
+          if (!isAdmin(interaction.member)) return interaction.reply(hidden('❌ Only admins can add wars.'));
+          const mvp = interaction.options.getUser('mvp', true);
+          if (mvp.bot) return interaction.reply(hidden('❌ The MVP must be a real member, not a bot.'));
+          const enemy = interaction.options.getString('enemy', true).trim();
+          if (!enemy) return interaction.reply(hidden('❌ Give the enemy clan a name.'));
+          const war = addWar(interaction.guildId, {
+            enemy,
+            tenSyr: interaction.options.getInteger('syr_10v10', true),
+            tenEnemy: interaction.options.getInteger('enemy_10v10', true),
+            fiveSyr: interaction.options.getInteger('syr_5v5', true),
+            fiveEnemy: interaction.options.getInteger('enemy_5v5', true),
+            mvpId: mvp.id,
+            takedowns: interaction.options.getInteger('takedowns', true),
+            date: interaction.options.getString('date')?.trim() || todayText(),
+            addedBy: interaction.user.id
+          });
+          logMod(interaction.guild, interaction.user, 'War added', `Added war **#${war.id}** against **${war.enemy}**.`);
+          const page = buildWarPage(interaction.guildId, 0, false); // the new war is always the newest (page 1)
+          return interaction.reply({ content: `✅ War **#${war.id}** was added to the war log.`, ...page });
+        }
+
+        const target = rankSub === 'user' ? interaction.options.getUser('user', true) : null;
         if (target) {
           if (target.bot) return interaction.reply(hidden('❌ Bots are not on the ranking.'));
           await interaction.deferReply();
@@ -3721,6 +3793,87 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
   }
 });
+
+// ---------- War log (/ranks war, /ranks addwar) ----------
+const WARS_FILE = path.join(__dirname, 'wars.json');
+
+function loadWars() {
+  try {
+    return JSON.parse(fs.readFileSync(WARS_FILE, 'utf8'));
+  } catch {
+    return {}; // file missing or invalid -> start empty
+  }
+}
+
+function saveWars() {
+  fs.writeFileSync(WARS_FILE, JSON.stringify(warData, null, 2));
+}
+
+// Structure: { [guildId]: { nextId, wars: { [id]: { id, enemy, tenSyr, tenEnemy, fiveSyr, fiveEnemy, mvpId, takedowns, date } } } }
+const warData = loadWars();
+
+function getGuildWars(guildId) {
+  if (!warData[guildId]) warData[guildId] = { nextId: 1, wars: {} };
+  return warData[guildId];
+}
+
+// Newest war first (page 1), oldest war last
+function sortedWars(guildId) {
+  return Object.values(getGuildWars(guildId).wars).sort((a, b) => b.id - a.id);
+}
+
+function addWar(guildId, war) {
+  const guildWars = getGuildWars(guildId);
+  const id = guildWars.nextId++; // the war id keeps counting up by itself
+  guildWars.wars[id] = { id, ...war };
+  saveWars();
+  return guildWars.wars[id];
+}
+
+function todayText() {
+  return new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Manila', year: 'numeric', month: 'long', day: 'numeric' }).format(new Date());
+}
+
+// One war per page. index 0 = newest war.
+function buildWarPage(guildId, index = 0, withButtons = true) {
+  const list = sortedWars(guildId);
+  if (!list.length) return null;
+  const i = Math.min(Math.max(index, 0), list.length - 1);
+  const w = list[i];
+
+  const syr = w.tenSyr + w.fiveSyr;
+  const enemy = w.tenEnemy + w.fiveEnemy;
+  const result = syr > enemy ? { text: '🏆 SYR Win', color: 0x2ecc71 } : syr < enemy ? { text: '💀 SYR Lose', color: 0xe74c3c } : { text: '🤝 Draw', color: 0xf1c40f };
+
+  const sp = '\n\u200b\n'; // blank line with a bit of extra room
+  const description = [
+    `**10 v 10**\n${w.tenSyr} - ${w.tenEnemy}`,
+    `**5 v 5**\n${w.fiveSyr} - ${w.fiveEnemy}`,
+    `**Overall score**\n${syr} - ${enemy}`,
+    `**${result.text}**`,
+    `⭐ **MVP Player:** <@${w.mvpId}> — **${w.takedowns}** takedown${w.takedowns === 1 ? '' : 's'}`,
+    `📅 ${w.date}\n🆔 **War ID:** #${w.id}`
+  ].join(sp);
+
+  const embed = new EmbedBuilder()
+    .setTitle(`⚔️ SYR vs ${w.enemy}`)
+    .setDescription(description)
+    .setColor(result.color)
+    .setFooter({ text: `Page ${i + 1}/${list.length} • War #${w.id}` });
+
+  if (!withButtons) return { embeds: [embed], components: [], allowedMentions: { parse: [] } };
+
+  const btn = (kind, label, targetIndex, disabled) =>
+    new ButtonBuilder().setCustomId(`war:${kind}:${list[targetIndex].id}`).setLabel(label).setStyle(ButtonStyle.Secondary).setDisabled(disabled);
+  const row = new ActionRowBuilder().addComponents(
+    btn('first', '⏮', 0, i === 0), // newest
+    btn('prev', '◀ Newer', Math.max(i - 1, 0), i === 0),
+    new ButtonBuilder().setCustomId('war:page').setLabel(`${i + 1}/${list.length}`).setStyle(ButtonStyle.Primary).setDisabled(true),
+    btn('next', 'Older ▶', Math.min(i + 1, list.length - 1), i === list.length - 1),
+    btn('last', '⏭', list.length - 1, i === list.length - 1) // oldest
+  );
+  return { embeds: [embed], components: [row], allowedMentions: { parse: [] } };
+}
 
 // ---------- Custom voice channels ("join to create") ----------
 // An admin picks a "➕ Create VC" channel with /setvc. Whoever joins it gets their own voice channel and becomes its owner.
@@ -5396,6 +5549,13 @@ client.on(Events.MessageCreate, async (message) => {
 
   // !ranks command (everyone)
   if (command === '`ranks') {
+    // `ranks war -> the war log (newest war first, one war per page)
+    if (message.content.trim().split(/\s+/)[1]?.toLowerCase() === 'war') {
+      const page = buildWarPage(message.guild.id, 0);
+      if (!page) return message.reply('📭 There are no wars in the war log yet. An admin can add one with `/ranks addwar`.');
+      return message.reply(page);
+    }
+
     // !ranks @user -> rank card with profile picture, kills and rank number
     const target = message.mentions.users.first();
     if (target) {
