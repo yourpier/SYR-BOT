@@ -5963,7 +5963,7 @@ function afkSetEmbed(user, name, reason) {
     .setColor(AFK_COLORS.set)
     .setAuthor({ name: `${name} is now AFK`, iconURL: user.displayAvatarURL({ size: 128 }) })
     .setTitle('💤 See you soon!')
-    .setDescription(`> ${escapeMd(reason)}\n\nI will tell anyone who mentions you, and welcome you back when you talk again.`)
+    .setDescription(`${escapeMd(reason)}\n\nI will tell anyone who mentions you, and welcome you back when you talk again.`)
     .setThumbnail(user.displayAvatarURL({ size: 256 }))
     .setFooter(afkFooter('Send any message to come back'))
     .setTimestamp();
@@ -5975,7 +5975,7 @@ function afkNoticeEmbed(user, name, afk) {
     .setColor(AFK_COLORS.notice)
     .setAuthor({ name: `${name} is AFK`, iconURL: user.displayAvatarURL({ size: 128 }) })
     .setTitle('💤 Currently away')
-    .setDescription(`> ${escapeMd(afk.reason)}`)
+    .setDescription(`${escapeMd(afk.reason)}`)
     .addFields({ name: '⏰ Away since', value: `<t:${Math.floor(afk.since / 1000)}:R>`, inline: true })
     .setThumbnail(user.displayAvatarURL({ size: 128 }))
     .setFooter(afkFooter('They will see your message when they are back'));
@@ -5988,7 +5988,7 @@ function afkWelcomeEmbed(user, name, afk) {
     .setAuthor({ name: `Welcome back, ${name}!`, iconURL: user.displayAvatarURL({ size: 128 }) })
     .setTitle('👋 You are back')
     .setDescription(`You were AFK for **${formatDuration(Date.now() - afk.since)}**.`)
-    .addFields({ name: '💤 You were away because', value: `> ${escapeMd(afk.reason)}` })
+    .addFields({ name: '💤 You were away because', value: `${escapeMd(afk.reason)}` })
     .setFooter(afkFooter('Your AFK status was removed'));
 }
 
