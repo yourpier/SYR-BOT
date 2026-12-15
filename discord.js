@@ -2802,6 +2802,11 @@ const HELP_PAGES = [
       { cmd: '`/hello`', desc: 'The bot greets you.' },
       { cmd: '`/info`', desc: 'Shows info about the bot.' },
       {
+        cmd: '`/av [user]`',
+        desc: "Shows a member's avatar in full size with download links (PNG, JPG, WEBP, GIF). If they have a different **server avatar**, you can switch between the two.",
+        prefix: 'av [@user]'
+      },
+      {
         cmd: '`/afk [reason]`',
         desc: 'Sets you as **AFK**. When someone mentions you, I tell them you are away and why. Send any message to come back and I will welcome you back.',
         prefix: 'afk [reason]'
@@ -3080,6 +3085,10 @@ const slashCommands = [
     .setName('randomship')
     .setDescription('Ship two random members 🎲')
     .addUserOption((o) => o.setName('user').setDescription('Ship this member with a random one (leave empty for two random members)')),
+  new SlashCommandBuilder()
+    .setName('av')
+    .setDescription("Shows a member's avatar 🖼️")
+    .addUserOption((o) => o.setName('user').setDescription('Member (default: you)')),
   new SlashCommandBuilder()
     .setName('afk')
     .setDescription('Set yourself as AFK 💤 (people who mention you are told, and you are welcomed back when you talk)')
@@ -3451,6 +3460,19 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
 
     // Hato / Ogarasu buttons under the ranking (anyone can switch; works on old messages too)
+    // /av: switch between the global and the server avatar
+    if (interaction.isButton() && interaction.customId.startsWith('av:') && interaction.inGuild()) {
+      try {
+        const [, mode, userId] = interaction.customId.split(':');
+        const user = await interaction.client.users.fetch(userId);
+        const member = await interaction.guild.members.fetch(userId).catch(() => null);
+        return await interaction.update(buildAvatarPayload(user, member, mode));
+      } catch (err) {
+        console.error('❌ Avatar button failed:', err);
+        return;
+      }
+    }
+
     // /family manage panel: buttons and menus
     if ((interaction.isButton() || interaction.isStringSelectMenu()) && interaction.customId.startsWith('fm:') && interaction.inGuild()) {
       return handleFamilyManage(interaction);
@@ -3645,6 +3667,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
           target,
           role
         );
+      }
+
+      case 'av': {
+        const user = interaction.options.getUser('user') ?? interaction.user;
+        const member = interaction.options.getMember('user') ?? (user.id === interaction.user.id ? interaction.member : null);
+        return interaction.reply(buildAvatarPayload(user, member));
       }
 
       case 'afk': {
@@ -5912,6 +5940,38 @@ async function buildRandomShipPayload(guild, userId) {
   return { content: '🎲 **Random ship!**', ...(await buildShipPayload(guild, ids[0], ids[1], 'p')) };
 }
 
+// ---------- Avatar (/av) ----------
+// mode 'g' = the global profile picture, 's' = the server profile picture (only when the member has one)
+function buildAvatarPayload(user, member, mode = 'g') {
+  const hasServerAvatar = Boolean(member?.avatar);
+  const useServer = mode === 's' && hasServerAvatar;
+  const source = useServer ? member : user;
+  const avatarHash = useServer ? member.avatar : user.avatar;
+  const animated = Boolean(avatarHash?.startsWith('a_')); // animated avatars have a hash that starts with a_
+  const url = (extension) => source.displayAvatarURL({ size: 1024, extension, forceStatic: extension !== 'gif' });
+  const name = member?.displayName ?? user.username;
+
+  const embed = new EmbedBuilder()
+    .setColor(0x5865f2)
+    .setTitle(`🖼️ ${name}'s ${useServer ? 'server ' : ''}avatar`)
+    .setImage(source.displayAvatarURL({ size: 1024 }))
+    .setFooter({ text: `ID: ${user.id}${animated ? ' • animated' : ''}` });
+
+  const links = [['PNG', 'png'], ['JPG', 'jpg'], ['WEBP', 'webp'], ...(animated ? [['GIF', 'gif']] : [])].map(([label, ext]) =>
+    new ButtonBuilder().setLabel(label).setStyle(ButtonStyle.Link).setURL(url(ext))
+  );
+  const components = [new ActionRowBuilder().addComponents(links)];
+  if (hasServerAvatar) {
+    components.push(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId(`av:g:${user.id}`).setLabel('Global avatar').setEmoji('🌐').setStyle(useServer ? ButtonStyle.Secondary : ButtonStyle.Primary).setDisabled(!useServer),
+        new ButtonBuilder().setCustomId(`av:s:${user.id}`).setLabel('Server avatar').setEmoji('🏠').setStyle(useServer ? ButtonStyle.Primary : ButtonStyle.Secondary).setDisabled(useServer)
+      )
+    );
+  }
+  return { embeds: [embed], components, allowedMentions: { parse: [] } };
+}
+
 // ---------- AFK (like Dyno) ----------
 // /afk [reason] marks you as away. Anyone who mentions you is told you are AFK (and why).
 // The moment you send a message again you are welcomed back and the AFK status is removed.
@@ -6244,6 +6304,17 @@ client.on(Events.MessageCreate, async (message) => {
     const problem = familyRequestError(message.guild, message.author, target, role);
     if (problem) return message.reply({ content: problem, allowedMentions: { parse: [] } });
     return startFamilyRequest((payload) => message.reply(payload), message.guild, message.author, target, role);
+  }
+
+  // !av [@user | user id]
+  if (command === '`av') {
+    const arg = message.content.trim().split(/\s+/)[1];
+    let user = message.mentions.users.first();
+    if (!user && arg && /^\d{17,20}$/.test(arg)) user = await message.client.users.fetch(arg).catch(() => null);
+    if (!user && arg) return message.reply('❌ I could not find that member. Mention them or use their ID.');
+    user ??= message.author;
+    const member = message.mentions.members?.first() ?? (await message.guild.members.fetch(user.id).catch(() => null));
+    return message.reply(buildAvatarPayload(user, member));
   }
 
   // !afk [reason]
