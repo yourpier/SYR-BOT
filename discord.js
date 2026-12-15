@@ -22,7 +22,8 @@ const {
   ModalBuilder,
   TextInputBuilder,
   TextInputStyle,
-  UserSelectMenuBuilder
+  UserSelectMenuBuilder,
+  StringSelectMenuBuilder
 } = require('discord.js');
 const { createCanvas, loadImage } = require('@napi-rs/canvas'); // npm install @napi-rs/canvas
 
@@ -2896,23 +2897,39 @@ const HELP_PAGES = [
       { cmd: '`/marriage [user]`', desc: 'Shows who someone is married to and since when.', prefix: 'marriage [@user]' },
       {
         cmd: '`/family tree [user]`',
-        desc: "Shows a family tree as a clean picture with everyone's profile picture and name.",
+        desc: "Shows the **whole family tree** as a clean picture with everyone's profile picture and name. No limits: up to 150 people, and big families are shrunk to fit.",
         prefix: 'family [@user]'
       },
       {
-        cmd: ['`/family addchild user`', '`/family addparent user`', '`/family addsibling user`'],
-        desc: 'Adds a child, parent or sibling. They must **accept**. A child has at most 2 parents, and a parent\'s spouse becomes a parent too. Siblings share a parent: whoever has no parents joins the other one\'s parents.',
-        prefix: 'family addchild @user'
+        cmd: '`/family manage`',
+        desc: 'Your family at a glance (spouse, parents, children, siblings, family size) with a **tree button** and menus to **disown a child** or **run away from a parent**.',
+        prefix: 'family manage'
       },
       {
-        cmd: '`/family remove user`',
-        desc: 'Removes a parent or child from your family **right away** (no permission needed) and shows the updated tree.',
-        prefix: 'family remove @user'
+        cmd: ['`/family adopt user`', '`/family addparent user`', '`/family addsibling user`'],
+        desc: "Adds a child, parent or sibling. They must **accept**. A child has at most 2 parents, and a parent's spouse becomes a parent too. Siblings share a parent: whoever has no parents joins the other one's parents.",
+        prefix: ['family adopt @user', 'family addparent @user', 'family addsibling @user'],
+        note: '`/family addchild` still works and does the same as `/family adopt`.'
       },
       {
-        cmd: '`/family removesibling user`',
-        desc: 'Removes a brother or sister **right away**: they leave the parents you share, so you are not siblings anymore.',
-        prefix: 'family removesibling @user'
+        cmd: ['`/family disown user`', '`/family runaway [parent]`'],
+        desc: 'Removes a child (**disown**) or a parent (**run away**) **right away**, no permission needed, and shows the updated tree. If you have two parents, pick one with `parent`.',
+        prefix: ['family disown @child', 'family runaway [@parent]']
+      },
+      {
+        cmd: ['`/family remove user`', '`/family removesibling user`'],
+        desc: 'Removes a parent or child (`remove`) or a brother or sister (`removesibling`) **right away**. A sibling leaves the parents you share, so you are not siblings anymore.',
+        prefix: ['family remove @user', 'family removesibling @user']
+      },
+      {
+        cmd: ['`/family children [user]`', '`/family parent [user]`', '`/family siblings [user]`'],
+        desc: 'Lists the children, parents or siblings of you or another member, marking **step** and **half** relatives.',
+        prefix: ['family children [@user]', 'family parent [@user]', 'family siblings [@user]']
+      },
+      {
+        cmd: '`/family relationship user [other]`',
+        desc: 'Shows **how two members are related** (parent, grandparent, sibling, aunt/uncle, cousin, in-law...) and the **path** between them through the family.',
+        prefix: 'family relationship @user [@other]'
       }
     ]
   },
@@ -3091,8 +3108,45 @@ const slashCommands = [
     .addSubcommand((sub) =>
       sub
         .setName('removesibling')
-        .setDescription('Remove a sibling from your family (they must agree)')
+        .setDescription('Remove a sibling from your family')
         .addUserOption((o) => o.setName('user').setDescription('The brother or sister to remove').setRequired(true))
+    )
+    .addSubcommand((sub) =>
+      sub.setName('manage').setDescription('Your family at a glance, with menus to disown a child or run away from a parent')
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('adopt')
+        .setDescription('Adopt someone as your child (they must accept)')
+        .addUserOption((o) => o.setName('user').setDescription('The member you want to adopt').setRequired(true))
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('disown')
+        .setDescription('Disown one of your children')
+        .addUserOption((o) => o.setName('user').setDescription('The child you want to disown').setRequired(true))
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('runaway')
+        .setDescription('Run away from your parent')
+        .addUserOption((o) => o.setName('parent').setDescription('The parent to run away from (optional if you have one parent)'))
+    )
+    .addSubcommand((sub) =>
+      sub.setName('children').setDescription("View your children or another member's").addUserOption((o) => o.setName('user').setDescription('Member (default: you)'))
+    )
+    .addSubcommand((sub) =>
+      sub.setName('parent').setDescription("View your parents or another member's").addUserOption((o) => o.setName('user').setDescription('Member (default: you)'))
+    )
+    .addSubcommand((sub) =>
+      sub.setName('siblings').setDescription("View your siblings or another member's").addUserOption((o) => o.setName('user').setDescription('Member (default: you)'))
+    )
+    .addSubcommand((sub) =>
+      sub
+        .setName('relationship')
+        .setDescription('See how two members are related (and the path between them)')
+        .addUserOption((o) => o.setName('user').setDescription('The member to look up').setRequired(true))
+        .addUserOption((o) => o.setName('other').setDescription('Compare with this member (default: you)'))
     ),
   new SlashCommandBuilder()
     .setName('marry')
@@ -3388,6 +3442,11 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
 
     // Hato / Ogarasu buttons under the ranking (anyone can switch; works on old messages too)
+    // /family manage panel: buttons and menus
+    if ((interaction.isButton() || interaction.isStringSelectMenu()) && interaction.customId.startsWith('fm:') && interaction.inGuild()) {
+      return handleFamilyManage(interaction);
+    }
+
     if (interaction.isButton() && interaction.customId.startsWith('wov:') && interaction.inGuild()) {
       try {
         const [, kind, pageText] = interaction.customId.split(':');
@@ -3540,7 +3599,31 @@ client.on(Events.InteractionCreate, async (interaction) => {
           );
         }
 
-        const role = sub === 'addchild' ? 'child' : sub === 'addsibling' ? 'sibling' : 'parent';
+        if (sub === 'manage') {
+          await interaction.deferReply();
+          return interaction.editReply(await buildFamilyManagePayload(interaction.guild, interaction.user));
+        }
+        if (sub === 'children' || sub === 'parent' || sub === 'siblings') {
+          return interaction.reply({ embeds: [buildFamilyListEmbed(interaction.guild, target ?? interaction.user, sub)], allowedMentions: { parse: [] } });
+        }
+        if (sub === 'relationship') {
+          const other = interaction.options.getUser('other') ?? interaction.user;
+          return interaction.reply({ embeds: [buildRelationshipEmbed(interaction.guild, other, interaction.options.getUser('user', true))], allowedMentions: { parse: [] } });
+        }
+        if (sub === 'disown') {
+          const problem = disownError(interaction.guild, interaction.user, target);
+          if (problem) return interaction.reply(hidden(problem));
+          await interaction.deferReply();
+          return startFamilyRemoval((payload) => interaction.editReply(payload), interaction.guild, interaction.user, target);
+        }
+        if (sub === 'runaway') {
+          const plan = runawayPlan(interaction.guild, interaction.user, interaction.options.getUser('parent'));
+          if (plan.error) return interaction.reply({ ...hidden(plan.error), allowedMentions: { parse: [] } });
+          await interaction.deferReply();
+          return startFamilyRemoval((payload) => interaction.editReply(payload), interaction.guild, interaction.user, { id: plan.parentId });
+        }
+
+        const role = sub === 'addchild' || sub === 'adopt' ? 'child' : sub === 'addsibling' ? 'sibling' : 'parent';
         const problem = familyRequestError(interaction.guild, interaction.user, target, role);
         if (problem) return interaction.reply(hidden(problem));
         return startFamilyRequest(
@@ -5224,6 +5307,309 @@ async function startSiblingRemoval(send, guild, actor, target) {
   return send({ embeds: [embed, ...(tree.embeds ?? [])], files: tree.files ?? [], allowedMentions: { parse: [] } });
 }
 
+// ---------- Koya-style family tools (all free, no limits) ----------
+// Relationships, lists of children / parents / siblings, the whole family size and the /family manage panel.
+const FAMILY_MAX_UP = 12; // how many generations up the tree is searched
+
+function ordinal(n) {
+  const suffix = ['th', 'st', 'nd', 'rd'];
+  const v = n % 100;
+  return n + (suffix[(v - 20) % 10] || suffix[v] || suffix[0]);
+}
+
+// "Grandparent" -> "Great-grandparent" -> "2x great-grandparent" ...
+function greatLabel(extra, base) {
+  if (extra <= 0) return base;
+  const lower = base.toLowerCase();
+  return extra === 1 ? `Great-${lower}` : `${extra}x great-${lower}`;
+}
+
+// m = generations up from A to the shared ancestor, n = generations down to B. Returns what B is to A.
+function bloodLabel(m, n) {
+  if (n === 0) return m === 1 ? 'Parent' : greatLabel(m - 2, 'Grandparent');
+  if (m === 0) return n === 1 ? 'Child' : greatLabel(n - 2, 'Grandchild');
+  if (m === 1 && n === 1) return 'Sibling';
+  if (n === 1) return greatLabel(m - 2, 'Aunt/Uncle');
+  if (m === 1) return greatLabel(n - 2, 'Niece/Nephew');
+  const degree = Math.min(m, n) - 1;
+  const removed = Math.abs(m - n);
+  const times = removed === 1 ? 'once' : removed === 2 ? 'twice' : `${removed} times`;
+  return `${ordinal(degree)} cousin${removed ? ` ${times} removed` : ''}`;
+}
+
+// id -> generations above `id` (the person themselves is 0)
+function ancestorDistances(guildId, id) {
+  const dist = new Map([[id, 0]]);
+  let frontier = [id];
+  for (let d = 1; d <= FAMILY_MAX_UP && frontier.length; d++) {
+    const next = [];
+    for (const x of frontier) {
+      for (const p of getParents(guildId, x)) {
+        if (!dist.has(p)) {
+          dist.set(p, d);
+          next.push(p);
+        }
+      }
+    }
+    frontier = next;
+  }
+  return dist;
+}
+
+// The closest shared ancestor of two people -> { m, n } or null when they are not blood related
+function bloodRelation(guildId, aId, bId) {
+  const da = ancestorDistances(guildId, aId);
+  const db = ancestorDistances(guildId, bId);
+  let best = null;
+  for (const [ancestor, m] of da) {
+    const n = db.get(ancestor);
+    if (n === undefined) continue;
+    if (!best || m + n < best.m + best.n) best = { m, n, ancestor };
+  }
+  return best;
+}
+
+// 'full' | 'half' | 'step' for two people who share a parent
+function siblingKind(guildId, aId, bId) {
+  const pa = getParents(guildId, aId);
+  const pb = getParents(guildId, bId);
+  const shared = pa.filter((p) => pb.includes(p));
+  if (shared.length === 0) return null;
+  if (shared.length === pa.length && shared.length === pb.length) return 'full';
+  const viaStep = shared.every((p) => isStepLink(guildId, aId, p) || isStepLink(guildId, bId, p));
+  return viaStep ? 'step' : 'half';
+}
+
+function getSiblings(guildId, id) {
+  const result = new Map();
+  for (const p of getParents(guildId, id)) {
+    for (const kid of getChildren(guildId, p)) {
+      if (kid !== id && !result.has(kid)) result.set(kid, siblingKind(guildId, id, kid));
+    }
+  }
+  return [...result.entries()].map(([sid, kind]) => ({ id: sid, kind }));
+}
+
+// Everyone that is connected to `id` through parents, children and spouses (the whole family)
+function familyNeighbours(guildId, id) {
+  const edges = [...getParents(guildId, id).map((x) => [x, 'parent']), ...getChildren(guildId, id).map((x) => [x, 'child'])];
+  const spouse = getSpouseId(guildId, id);
+  if (spouse) edges.push([spouse, 'spouse']);
+  return edges;
+}
+
+function familySize(guildId, id) {
+  const seen = new Set([id]);
+  const queue = [id];
+  while (queue.length) {
+    for (const [next] of familyNeighbours(guildId, queue.shift())) {
+      if (!seen.has(next)) {
+        seen.add(next);
+        queue.push(next);
+      }
+    }
+  }
+  return seen.size;
+}
+
+// Shortest way from A to B through the family -> [{ id, via }] (via = how you get to that person from the one before)
+function familyPath(guildId, aId, bId, maxSteps = 14) {
+  const prev = new Map([[aId, null]]);
+  let frontier = [aId];
+  for (let step = 0; step < maxSteps && frontier.length; step++) {
+    const next = [];
+    for (const x of frontier) {
+      for (const [id, via] of familyNeighbours(guildId, x)) {
+        if (prev.has(id)) continue;
+        prev.set(id, { from: x, via });
+        if (id === bId) {
+          const path = [];
+          for (let cur = bId; cur !== aId; cur = prev.get(cur).from) path.unshift({ id: cur, via: prev.get(cur).via });
+          return [{ id: aId, via: null }, ...path];
+        }
+        next.push(id);
+      }
+    }
+    frontier = next;
+  }
+  return null;
+}
+
+// What B is to A: { label } or null when they are not connected at all
+function describeRelationship(guildId, aId, bId) {
+  if (getSpouseId(guildId, aId) === bId) return { label: 'Spouse' };
+
+  const blood = bloodRelation(guildId, aId, bId);
+  if (blood) {
+    let label = bloodLabel(blood.m, blood.n);
+    if (label === 'Sibling') {
+      const kind = siblingKind(guildId, aId, bId);
+      label = kind === 'half' ? 'Half-sibling' : kind === 'step' ? 'Step-sibling' : 'Sibling';
+    } else if (label === 'Parent' && isStepLink(guildId, aId, bId)) label = 'Step-parent';
+    else if (label === 'Child' && isStepLink(guildId, bId, aId)) label = 'Step-child';
+    return { label };
+  }
+
+  const spouseA = getSpouseId(guildId, aId);
+  if (spouseA) {
+    const r = bloodRelation(guildId, spouseA, bId); // a relative of my spouse
+    if (r) return { label: `${bloodLabel(r.m, r.n)}-in-law` };
+  }
+  const spouseB = getSpouseId(guildId, bId);
+  if (spouseB) {
+    const r = bloodRelation(guildId, aId, spouseB); // the spouse of one of my relatives
+    if (r) return { label: `${bloodLabel(r.m, r.n)}-in-law` };
+  }
+  return familyPath(guildId, aId, bId) ? { label: 'Distant relative' } : null;
+}
+
+function buildRelationshipEmbed(guild, a, b) {
+  const gid = guild.id;
+  if (a.bot || b.bot) return simpleEmbed('🤖 No family', 0x95a5a6, 'Bots do not have families, they have source code.');
+  if (a.id === b.id) return simpleEmbed('🪞 That is the same person', 0x95a5a6, 'Pick two different members to see how they are related.');
+
+  const rel = describeRelationship(gid, a.id, b.id);
+  if (!rel) {
+    return simpleEmbed('🔗 Relationship', 0x95a5a6, `<@${a.id}> and <@${b.id}> are not related (yet). 💞\nUse \`/marry\`, \`/family adopt\` or \`/family addparent\` to connect them.`);
+  }
+  const path = familyPath(gid, a.id, b.id);
+  const pathText =
+    path && path.length > 2
+      ? `\n\n**Path**\n${path.map((p, i) => (i === 0 ? `<@${p.id}>` : `*${p.via}* <@${p.id}>`)).join(' → ')}`
+      : '';
+  return simpleEmbed(
+    '🔗 Relationship',
+    0x9b59b6,
+    `<@${b.id}> is <@${a.id}>'s **${rel.label}**.${pathText}\n\n👥 Family size: **${familySize(gid, a.id)}**`
+  );
+}
+
+// kind: 'children' | 'parent' | 'siblings'
+function buildFamilyListEmbed(guild, user, kind) {
+  const gid = guild.id;
+  if (user.bot) return simpleEmbed('🤖 No family', 0x95a5a6, 'Bots do not have families, they have source code.');
+
+  if (kind === 'children') {
+    const kids = getChildren(gid, user.id);
+    if (!kids.length) return simpleEmbed('👶 Children', 0x3498db, `<@${user.id}> has no children yet. Use \`/family adopt\` to add one.`);
+    const lines = kids.map((kid) => {
+      const other = getParents(gid, kid).find((p) => p !== user.id);
+      return `• <@${kid}>${isStepLink(gid, kid, user.id) ? ' *(step-child)*' : ''}${other ? ` — with <@${other}>` : ''}`;
+    });
+    return simpleEmbed(`👶 Children (${kids.length})`, 0x3498db, `<@${user.id}>'s children:\n\n${lines.join('\n')}`);
+  }
+
+  if (kind === 'parent') {
+    const parents = getParents(gid, user.id);
+    if (!parents.length) return simpleEmbed('👪 Parents', 0x3498db, `<@${user.id}> has no parents yet. Use \`/family addparent\` to add one.`);
+    const lines = parents.map((p) => `• <@${p}>${isStepLink(gid, user.id, p) ? ' *(step-parent)*' : ''}`);
+    return simpleEmbed(`👪 Parents (${parents.length})`, 0x3498db, `<@${user.id}>'s parents:\n\n${lines.join('\n')}`);
+  }
+
+  const siblings = getSiblings(gid, user.id);
+  if (!siblings.length) return simpleEmbed('👫 Siblings', 0x3498db, `<@${user.id}> has no siblings yet. Use \`/family addsibling\` to add one.`);
+  const lines = siblings.map((s) => `• <@${s.id}>${s.kind === 'half' ? ' *(half-sibling)*' : s.kind === 'step' ? ' *(step-sibling)*' : ''}`);
+  return simpleEmbed(`👫 Siblings (${siblings.length})`, 0x3498db, `<@${user.id}>'s siblings:\n\n${lines.join('\n')}`);
+}
+
+// The /family manage panel: your family at a glance, with menus to disown a child or run away from a parent
+async function buildFamilyManagePayload(guild, user) {
+  const gid = guild.id;
+  const parents = getParents(gid, user.id);
+  const kids = getChildren(gid, user.id);
+  const siblings = getSiblings(gid, user.id);
+  const spouse = getSpouseId(gid, user.id);
+  const list = (ids, max = 8) => (ids.length ? ids.slice(0, max).map((i) => `<@${i}>`).join(', ') + (ids.length > max ? ` +${ids.length - max} more` : '') : '*none*');
+
+  const name = await getDisplayName(guild, user.id);
+  const embed = new EmbedBuilder()
+    .setTitle(`👪 ${escapeMd(name)}'s Family`)
+    .setColor(0x9b59b6)
+    .setDescription('Open your tree with the button, or use the menus to remove someone from your family (it happens right away).')
+    .addFields(
+      { name: '💍 Spouse', value: spouse ? `<@${spouse}>` : '*none*' },
+      { name: '👪 Parents', value: list(parents) },
+      { name: '👶 Children', value: list(kids) },
+      { name: '👫 Siblings', value: list(siblings.map((s) => s.id)) },
+      { name: '👥 Family size', value: `${familySize(gid, user.id)}` }
+    );
+
+  const rows = [
+    new ActionRowBuilder().addComponents(
+      new ButtonBuilder().setCustomId(`fm:tree:${user.id}`).setLabel('Family tree').setEmoji('🌳').setStyle(ButtonStyle.Primary),
+      new ButtonBuilder().setCustomId(`fm:refresh:${user.id}`).setLabel('Refresh').setEmoji('🔄').setStyle(ButtonStyle.Secondary)
+    )
+  ];
+  const menu = async (action, placeholder, ids) => {
+    const shown = ids.slice(0, 25);
+    const names = await Promise.all(shown.map((id) => getDisplayName(guild, id)));
+    return new ActionRowBuilder().addComponents(
+      new StringSelectMenuBuilder()
+        .setCustomId(`fm:${action}:${user.id}`)
+        .setPlaceholder(placeholder)
+        .addOptions(shown.map((id, i) => ({ label: names[i].slice(0, 100), value: id })))
+    );
+  };
+  if (kids.length) rows.push(await menu('disown', 'Disown a child…', kids));
+  if (parents.length) rows.push(await menu('runaway', 'Run away from a parent…', parents));
+
+  return { embeds: [embed], components: rows, allowedMentions: { parse: [] } };
+}
+
+// Buttons and menus of the /family manage panel (only the person who opened it can use them)
+async function handleFamilyManage(interaction) {
+  const [, action, ownerId] = interaction.customId.split(':');
+  if (interaction.user.id !== ownerId) return interaction.reply(hidden('❌ This is not your family panel. Open your own with `/family manage`.'));
+  const guild = interaction.guild;
+
+  try {
+    if (action === 'tree') {
+      await interaction.deferReply();
+      const payload = await buildFamilyTreePayload(guild, interaction.user);
+      return interaction.editReply({ ...payload, allowedMentions: { parse: [] } });
+    }
+    if (action === 'refresh') return interaction.update(await buildFamilyManagePayload(guild, interaction.user));
+
+    if ((action === 'disown' || action === 'runaway') && interaction.isStringSelectMenu()) {
+      const otherId = interaction.values[0];
+      const [parentId, childId] = action === 'disown' ? [interaction.user.id, otherId] : [otherId, interaction.user.id];
+      let note = '❌ That family link no longer exists.';
+      if (getParents(guild.id, childId).includes(parentId)) {
+        const removed = applyFamilyRemoval(guild.id, parentId, childId);
+        note = `✂️ ${removed.map((id) => `<@${id}>`).join(' & ')} ${removed.length > 1 ? 'are' : 'is'} no longer ${removed.length > 1 ? 'the parents' : 'the parent'} of <@${childId}>.`;
+      }
+      await interaction.update(await buildFamilyManagePayload(guild, interaction.user));
+      return interaction.followUp({ content: note, flags: MessageFlags.Ephemeral, allowedMentions: { parse: [] } });
+    }
+  } catch (err) {
+    console.error('❌ Family panel failed:', err);
+    if (!interaction.replied && !interaction.deferred) interaction.reply(hidden('❌ Something went wrong. Try `/family manage` again.')).catch(() => {});
+  }
+}
+
+// /family disown: only your own children
+function disownError(guild, actor, target) {
+  if (target.bot) return '🤖 Bots do not have families, they have source code.';
+  const gid = guild.id;
+  if (target.id === actor.id) return '💀 You cannot disown yourself.';
+  if (getParents(gid, target.id).includes(actor.id)) return null;
+  if (getParents(gid, actor.id).includes(target.id)) return '👪 That is your **parent**, not your child. Use `/family runaway` instead.';
+  return '❌ That member is not your child.';
+}
+
+// /family runaway: leave a parent. Returns { error } or { parentId }
+function runawayPlan(guild, actor, parentUser) {
+  const parents = getParents(guild.id, actor.id);
+  if (!parents.length) return { error: '👪 You do not have a parent to run away from.' };
+  if (parentUser) {
+    if (parentUser.bot) return { error: '🤖 Bots do not have families, they have source code.' };
+    if (!parents.includes(parentUser.id)) return { error: '❌ That member is not your parent.' };
+    return { parentId: parentUser.id };
+  }
+  if (parents.length > 1) return { error: `👪 You have two parents (${parents.map((p) => `<@${p}>`).join(' & ')}). Pick one with the \`parent\` option.` };
+  return { parentId: parents[0] };
+}
+
 // Builds the tree starting from `id`, listing children (and their spouses) below it
 function buildFamilyNode(guildId, id, depth, seen, budget) {
   seen.add(id);
@@ -5232,7 +5618,7 @@ function buildFamilyNode(guildId, id, depth, seen, budget) {
 
   if (spouseId) seen.add(spouseId);
   const node = { id, spouseId, partnerKind, children: [] };
-  if (depth >= 5) return node;
+  if (depth >= 15) return node; // very deep families are still shown in full
 
   // a married couple is one family; an unmarried co-parent only shares the children they have with this person
   const kids = new Set([...getChildren(guildId, id), ...(spouseId && partnerKind === 'spouse' ? getChildren(guildId, spouseId) : [])]);
@@ -5351,16 +5737,16 @@ function drawPerson(ctx, cx, top, person, highlight, caption) {
 async function buildFamilyTreePayload(guild, user) {
   const gid = guild.id;
 
-  // Climb up to 3 generations to find the top of this person's family (a married-in partner follows their spouse's side)
+  // Climb up to find the top of this person's family, so the whole family is shown (a married-in partner follows their spouse's side)
   let rootId = user.id;
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < FAMILY_MAX_UP; i++) {
     const spouseId = getSpouseId(gid, rootId);
     const up = getParents(gid, rootId)[0] ?? (spouseId ? getParents(gid, spouseId)[0] : undefined);
     if (!up) break;
     rootId = up;
   }
 
-  const budget = { left: 30, cut: false };
+  const budget = { left: 150, cut: false }; // up to 150 people in one picture, no paywall
   const root = buildFamilyNode(gid, rootId, 0, new Set(), budget);
 
   const ids = new Set();
@@ -5388,7 +5774,7 @@ async function buildFamilyTreePayload(guild, user) {
   if (alone) {
     return {
       embeds: [
-        simpleEmbed(`🌳 ${escapeMd(ownerName)}'s Family Tree`, 0x2ecc71, 'No family yet! Use `/family addchild`, `/family addparent`, `/family addsibling` or `/marry` someone to start one. 💞')
+        simpleEmbed(`🌳 ${escapeMd(ownerName)}'s Family Tree`, 0x2ecc71, 'No family yet! Use `/family adopt`, `/family addparent`, `/family addsibling` or `/marry` someone to start one. 💞')
       ]
     };
   }
@@ -5399,8 +5785,11 @@ async function buildFamilyTreePayload(guild, user) {
   const H = TREE.header + TREE.margin + treeDepth(root) * TREE.levelHeight - 40;
   layoutFamilyNode(root, (W - totalWidth) / 2, 0);
 
-  const canvas = createCanvas(W, H);
+  // Very big families are drawn smaller so the picture always fits in one image
+  const scale = Math.min(1, 8000 / Math.max(W, H));
+  const canvas = createCanvas(Math.round(W * scale), Math.round(H * scale));
   const ctx = canvas.getContext('2d');
+  ctx.scale(scale, scale);
   ctx.fillStyle = TREE_BG; // soft romantic pink background
   ctx.fillRect(0, 0, W, H);
 
@@ -5482,7 +5871,10 @@ async function buildFamilyTreePayload(guild, user) {
     ctx.fillText('… and more', W - 30, H - 20);
   }
 
-  return { files: [new AttachmentBuilder(canvas.toBuffer('image/png'), { name: 'family-tree.png' })] };
+  return {
+    content: `👥 **${ids.size}** people in this family tree${budget.cut ? ' (the biggest branches are cut off)' : ''}`,
+    files: [new AttachmentBuilder(canvas.toBuffer('image/png'), { name: 'family-tree.png' })]
+  };
 }
 
 // ----- Random ship -----
@@ -5656,18 +6048,47 @@ client.on(Events.MessageCreate, async (message) => {
     return message.reply({ ...result, allowedMentions: { parse: [] } });
   }
 
-  // !family [tree|addchild|addparent|addsibling|remove|removesibling] [@user]
+  // !family [tree|manage|adopt|disown|runaway|children|parent|siblings|relationship|addchild|addparent|addsibling|remove|removesibling] [@user]
   if (command === '`family') {
     const args = message.content.trim().split(/\s+/).slice(1);
-    const sub = args[0]?.toLowerCase();
-    const target = message.mentions.users.first();
+    let sub = args[0]?.toLowerCase();
+    const mentioned = [...message.mentions.users.values()];
+    const target = mentioned[0];
+    if (sub === 'adopt') sub = 'addchild'; // same thing
 
     if (!sub || sub === 'tree' || sub.startsWith('<@')) {
       const payload = await buildFamilyTreePayload(message.guild, target ?? message.author);
       return message.reply({ ...payload, allowedMentions: { parse: [] } });
     }
+    if (sub === 'manage') {
+      return message.reply(await buildFamilyManagePayload(message.guild, message.author));
+    }
+    if (sub === 'children' || sub === 'parent' || sub === 'parents' || sub === 'siblings') {
+      const kind = sub === 'parents' ? 'parent' : sub;
+      return message.reply({ embeds: [buildFamilyListEmbed(message.guild, target ?? message.author, kind)], allowedMentions: { parse: [] } });
+    }
+    if (sub === 'relationship') {
+      if (!target) return message.reply('Usage: `` `family relationship @user [@other] ``');
+      const [first, second] = mentioned.length > 1 ? [mentioned[1], mentioned[0]] : [message.author, target];
+      return message.reply({ embeds: [buildRelationshipEmbed(message.guild, first, second)], allowedMentions: { parse: [] } });
+    }
+    if (sub === 'runaway') {
+      const plan = runawayPlan(message.guild, message.author, target);
+      if (plan.error) return message.reply({ content: plan.error, allowedMentions: { parse: [] } });
+      return startFamilyRemoval((payload) => message.reply(payload), message.guild, message.author, { id: plan.parentId });
+    }
+    if (sub === 'disown') {
+      if (!target) return message.reply('Usage: `` `family disown @child ``');
+      const problem = disownError(message.guild, message.author, target);
+      if (problem) return message.reply({ content: problem, allowedMentions: { parse: [] } });
+      return startFamilyRemoval((payload) => message.reply(payload), message.guild, message.author, target);
+    }
     if (!['addchild', 'addparent', 'addsibling', 'remove', 'removesibling'].includes(sub) || !target) {
-      return message.reply('Usage: `` `family [tree] [@user] ``, `` `family addchild @user ``, `` `family addparent @user ``, `` `family addsibling @user ``, `` `family remove @user `` or `` `family removesibling @user ``');
+      return message.reply(
+        'Usage: `` `family [tree] [@user] ``, `` `family manage ``, `` `family adopt @user ``, `` `family disown @user ``, `` `family runaway [@parent] ``, ' +
+          '`` `family children|parent|siblings [@user] ``, `` `family relationship @user [@other] ``, `` `family addparent @user ``, `` `family addsibling @user ``, ' +
+          '`` `family remove @user `` or `` `family removesibling @user ``'
+      );
     }
     if (sub === 'removesibling') {
       const problem = siblingRemoveError(message.guild, message.author, target);
