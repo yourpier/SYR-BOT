@@ -2808,7 +2808,7 @@ const HELP_PAGES = [
       },
       {
         cmd: '`/afk [reason]`',
-        desc: 'Sets you as **AFK**. When someone mentions you, I tell them you are away and why. Send any message to come back and I will welcome you back.',
+        desc: 'Sets you as **AFK**. When someone mentions you, I tell them you are away and why, and **DM you** who pinged you, what they said and a link to the message (turn that off with `dm:False`). Send any message to come back and I will welcome you back.',
         prefix: 'afk [reason]'
       },
       { cmd: '`/link`', desc: 'Shows all the links and private servers.', prefix: 'link' },
@@ -3092,7 +3092,8 @@ const slashCommands = [
   new SlashCommandBuilder()
     .setName('afk')
     .setDescription('Set yourself as AFK 💤 (people who mention you are told, and you are welcomed back when you talk)')
-    .addStringOption((o) => o.setName('reason').setDescription('Why you are away (optional)').setMaxLength(150)),
+    .addStringOption((o) => o.setName('reason').setDescription('Why you are away (optional)').setMaxLength(150))
+    .addBooleanOption((o) => o.setName('dm').setDescription('DM me who mentions me and what they said (default: yes)')),
   new SlashCommandBuilder()
     .setName('family')
     .setDescription('Your family tree 🌳')
@@ -3676,9 +3677,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
 
       case 'afk': {
-        const reason = setAfk(interaction.guildId, interaction.user.id, interaction.options.getString('reason'));
+        const dm = interaction.options.getBoolean('dm') ?? true;
+        const reason = setAfk(interaction.guildId, interaction.user.id, interaction.options.getString('reason'), dm);
         return interaction.reply({
-          embeds: [afkSetEmbed(interaction.user, interaction.member?.displayName ?? interaction.user.username, reason)],
+          embeds: [afkSetEmbed(interaction.user, interaction.member?.displayName ?? interaction.user.username, reason, dm)],
           allowedMentions: { parse: [] }
         });
       }
@@ -5989,13 +5991,14 @@ function saveAfk() {
   fs.writeFileSync(AFK_FILE, JSON.stringify(afkData, null, 2));
 }
 
-// Structure: { [guildId]: { [userId]: { reason, since } } }
+// Structure: { [guildId]: { [userId]: { reason, since, dm, pings } } }
 const afkData = loadAfk();
+const afkDmCooldown = new Map(); // `${afkUserId}:${pingerId}` -> last DM time (stops DM floods)
 const afkNoticeCooldown = new Map(); // `${channelId}:${userId}` -> last time we told people (stops spam when someone is mentioned many times)
 
-function setAfk(guildId, userId, reason) {
+function setAfk(guildId, userId, reason, dm = true) {
   const clean = String(reason ?? '').replace(/\s+/g, ' ').trim().slice(0, 150) || 'AFK';
-  (afkData[guildId] ??= {})[userId] = { reason: clean, since: Date.now() };
+  (afkData[guildId] ??= {})[userId] = { reason: clean, since: Date.now(), dm, pings: 0 }; // dm = send them a DM when they are mentioned
   saveAfk();
   return clean;
 }
@@ -6018,12 +6021,15 @@ const AFK_COLORS = { set: 0x9b59b6, notice: 0x5865f2, back: 0x2ecc71 };
 const afkFooter = (text) => ({ text });
 
 // Shown when someone sets themselves AFK
-function afkSetEmbed(user, name, reason) {
+function afkSetEmbed(user, name, reason, dm = true) {
   return new EmbedBuilder()
     .setColor(AFK_COLORS.set)
     .setAuthor({ name: `${name} is now AFK`, iconURL: user.displayAvatarURL({ size: 128 }) })
     .setTitle('💤 See you soon!')
-    .setDescription(`${escapeMd(reason)}\n\nI will tell anyone who mentions you, and welcome you back when you talk again.`)
+    .setDescription(
+      `${escapeMd(reason)}\n\nI will tell anyone who mentions you, and welcome you back when you talk again.` +
+        (dm ? '\n📩 I will **DM you** who pinged you and what they said.' : '')
+    )
     .setThumbnail(user.displayAvatarURL({ size: 256 }))
     .setFooter(afkFooter('Send any message to come back'))
     .setTimestamp();
@@ -6048,8 +6054,36 @@ function afkWelcomeEmbed(user, name, afk) {
     .setAuthor({ name: `Welcome back, ${name}!`, iconURL: user.displayAvatarURL({ size: 128 }) })
     .setTitle('👋 You are back')
     .setDescription(`You were AFK for **${formatDuration(Date.now() - afk.since)}**.`)
-    .addFields({ name: '💤 You were away because', value: `${escapeMd(afk.reason)}` })
+    .addFields(
+      { name: '💤 You were away because', value: `${escapeMd(afk.reason)}` },
+      ...(afk.pings ? [{ name: '📩 Mentions while away', value: `${afk.pings}`, inline: true }] : [])
+    )
     .setFooter(afkFooter('Your AFK status was removed'));
+}
+
+// DMs the AFK member who mentioned them, what was said and a link to the message
+async function sendAfkPingDm(message, afkUser) {
+  try {
+    // never leak a message from a channel the AFK member cannot see
+    const member = message.guild.members.cache.get(afkUser.id) ?? (await message.guild.members.fetch(afkUser.id).catch(() => null));
+    if (!member || !message.channel.permissionsFor(member)?.has(PermissionsBitField.Flags.ViewChannel)) return;
+
+    const pinger = message.member?.displayName ?? message.author.username;
+    const text = message.cleanContent?.trim();
+    const embed = new EmbedBuilder()
+      .setColor(AFK_COLORS.notice)
+      .setAuthor({ name: `${pinger} mentioned you`, iconURL: message.author.displayAvatarURL({ size: 128 }) })
+      .setTitle('📩 You were mentioned while AFK')
+      .setDescription(text ? text.slice(0, 1500) : '*(no text)*')
+      .addFields({ name: '📍 Where', value: `${message.guild.name} • <#${message.channel.id}>` })
+      .setTimestamp(message.createdTimestamp);
+    if (message.attachments.size) embed.addFields({ name: '📎 Attachments', value: `${message.attachments.size}`, inline: true });
+
+    const row = new ActionRowBuilder().addComponents(new ButtonBuilder().setLabel('Jump to message').setStyle(ButtonStyle.Link).setURL(message.url));
+    await afkUser.send({ embeds: [embed], components: [row] });
+  } catch {
+    // DMs closed -> nothing we can do
+  }
 }
 
 // Runs on every server message: welcomes AFK members back and tells people when they mention someone who is AFK
@@ -6079,6 +6113,15 @@ async function handleAfk(message) {
     for (const user of message.mentions.users.values()) {
       const afk = users[user.id];
       if (!afk || user.bot || user.id === message.author.id) continue;
+
+      afk.pings = (afk.pings ?? 0) + 1;
+      saveAfk();
+      const dmKey = `${user.id}:${message.author.id}`;
+      if (afk.dm !== false && now - (afkDmCooldown.get(dmKey) ?? 0) > 5000) {
+        afkDmCooldown.set(dmKey, now);
+        sendAfkPingDm(message, user); // runs in the background
+      }
+
       const key = `${message.channel.id}:${user.id}`;
       if (now - (afkNoticeCooldown.get(key) ?? 0) < 10000) continue;
       afkNoticeCooldown.set(key, now);
