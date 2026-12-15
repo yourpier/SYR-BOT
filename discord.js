@@ -3650,7 +3650,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       case 'afk': {
         const reason = setAfk(interaction.guildId, interaction.user.id, interaction.options.getString('reason'));
         return interaction.reply({
-          content: `💤 <@${interaction.user.id}> is now AFK: **${escapeMd(reason)}**\nI will tell people who mention you, and welcome you back when you talk again.`,
+          embeds: [afkSetEmbed(interaction.user, interaction.member?.displayName ?? interaction.user.username, reason)],
           allowedMentions: { parse: [] }
         });
       }
@@ -5953,6 +5953,45 @@ function formatDuration(ms) {
   return parts.slice(0, 2).join(' and ');
 }
 
+// ----- AFK embeds -----
+const AFK_COLORS = { set: 0x9b59b6, notice: 0x5865f2, back: 0x2ecc71 };
+const afkFooter = (text) => ({ text });
+
+// Shown when someone sets themselves AFK
+function afkSetEmbed(user, name, reason) {
+  return new EmbedBuilder()
+    .setColor(AFK_COLORS.set)
+    .setAuthor({ name: `${name} is now AFK`, iconURL: user.displayAvatarURL({ size: 128 }) })
+    .setTitle('💤 See you soon!')
+    .setDescription(`> ${escapeMd(reason)}\n\nI will tell anyone who mentions you, and welcome you back when you talk again.`)
+    .setThumbnail(user.displayAvatarURL({ size: 256 }))
+    .setFooter(afkFooter('Send any message to come back'))
+    .setTimestamp();
+}
+
+// Shown when someone mentions an AFK member
+function afkNoticeEmbed(user, name, afk) {
+  return new EmbedBuilder()
+    .setColor(AFK_COLORS.notice)
+    .setAuthor({ name: `${name} is AFK`, iconURL: user.displayAvatarURL({ size: 128 }) })
+    .setTitle('💤 Currently away')
+    .setDescription(`> ${escapeMd(afk.reason)}`)
+    .addFields({ name: '⏰ Away since', value: `<t:${Math.floor(afk.since / 1000)}:R>`, inline: true })
+    .setThumbnail(user.displayAvatarURL({ size: 128 }))
+    .setFooter(afkFooter('They will see your message when they are back'));
+}
+
+// Shown when an AFK member comes back
+function afkWelcomeEmbed(user, name, afk) {
+  return new EmbedBuilder()
+    .setColor(AFK_COLORS.back)
+    .setAuthor({ name: `Welcome back, ${name}!`, iconURL: user.displayAvatarURL({ size: 128 }) })
+    .setTitle('👋 You are back')
+    .setDescription(`You were AFK for **${formatDuration(Date.now() - afk.since)}**.`)
+    .addFields({ name: '💤 You were away because', value: `> ${escapeMd(afk.reason)}` })
+    .setFooter(afkFooter('Your AFK status was removed'));
+}
+
 // Runs on every server message: welcomes AFK members back and tells people when they mention someone who is AFK
 async function handleAfk(message) {
   try {
@@ -5967,7 +6006,7 @@ async function handleAfk(message) {
       saveAfk();
       const welcome = await message
         .reply({
-          content: `👋 Welcome back <@${message.author.id}>! You were AFK for **${formatDuration(Date.now() - mine.since)}**.`,
+          embeds: [afkWelcomeEmbed(message.author, message.member?.displayName ?? message.author.username, mine)],
           allowedMentions: { parse: [], repliedUser: false }
         })
         .catch(() => null);
@@ -5976,7 +6015,7 @@ async function handleAfk(message) {
 
     // 2) somebody mentioned (or replied to) a member who is AFK
     const now = Date.now();
-    const lines = [];
+    const embeds = [];
     for (const user of message.mentions.users.values()) {
       const afk = users[user.id];
       if (!afk || user.bot || user.id === message.author.id) continue;
@@ -5984,10 +6023,10 @@ async function handleAfk(message) {
       if (now - (afkNoticeCooldown.get(key) ?? 0) < 10000) continue;
       afkNoticeCooldown.set(key, now);
       const name = message.guild.members.cache.get(user.id)?.displayName ?? user.username;
-      lines.push(`💤 **${escapeMd(name)}** is AFK: ${escapeMd(afk.reason)} — <t:${Math.floor(afk.since / 1000)}:R>`);
-      if (lines.length >= 5) break;
+      embeds.push(afkNoticeEmbed(user, name, afk));
+      if (embeds.length >= 5) break;
     }
-    if (lines.length) await message.reply({ content: lines.join('\n'), allowedMentions: { parse: [], repliedUser: false } });
+    if (embeds.length) await message.reply({ embeds, allowedMentions: { parse: [], repliedUser: false } });
   } catch (err) {
     console.error('❌ AFK handler failed:', err);
   }
@@ -6211,7 +6250,7 @@ client.on(Events.MessageCreate, async (message) => {
   if (command === '`afk') {
     const reason = setAfk(message.guild.id, message.author.id, message.content.trim().replace(/^\S+\s*/, ''));
     return message.reply({
-      content: `💤 <@${message.author.id}> is now AFK: **${escapeMd(reason)}**\nI will tell people who mention you, and welcome you back when you talk again.`,
+      embeds: [afkSetEmbed(message.author, message.member?.displayName ?? message.author.username, reason)],
       allowedMentions: { parse: [] }
     });
   }
