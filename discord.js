@@ -2967,6 +2967,11 @@ const HELP_PAGES = [
       },
       { cmd: '`/cancelscrim`', desc: 'Removes a scrim announcement by its scrim ID.', prefix: 'cancelscrim [scrimid]' },
       {
+        cmd: '`/247 join [channel]`',
+        desc: 'Makes the bot join a voice channel and **stay there 24/7**, for example to grind hours. It rejoins by itself if it is kicked, moved or the bot restarts. Leave the channel empty to use the one you are in.',
+        note: 'Also: `/247 leave` turns it off and `/247 status` shows where it is staying. Needs the `@discordjs/voice` and `tweetnacl` packages.'
+      },
+      {
         cmd: '`/setvc`',
         desc: 'Sets up custom voice channels: pick the voice channel people join to get their own VC, or leave it empty and I create one. Use `disable` to turn it off.',
         note: 'I need **Manage Channels** and **Move Members**.'
@@ -3085,6 +3090,17 @@ const slashCommands = [
     .setName('randomship')
     .setDescription('Ship two random members 🎲')
     .addUserOption((o) => o.setName('user').setDescription('Ship this member with a random one (leave empty for two random members)')),
+  new SlashCommandBuilder()
+    .setName('247')
+    .setDescription('Keep the bot in a voice channel 24/7 (join and leave are admin only)')
+    .addSubcommand((sub) =>
+      sub
+        .setName('join')
+        .setDescription('Make the bot join a voice channel and stay there forever')
+        .addChannelOption((o) => o.setName('channel').setDescription('Voice channel (default: the one you are in)').addChannelTypes(ChannelType.GuildVoice))
+    )
+    .addSubcommand((sub) => sub.setName('leave').setDescription('Make the bot leave and turn 24/7 mode off'))
+    .addSubcommand((sub) => sub.setName('status').setDescription('Shows where the bot is staying 24/7')),
   new SlashCommandBuilder()
     .setName('av')
     .setDescription("Shows a member's avatar 🖼️")
@@ -3425,6 +3441,7 @@ client.once(Events.ClientReady, (readyClient) => {
   console.log(`✅ Bot is online! Logged in as ${readyClient.user.tag}`);
   registerSlashCommands();
   cleanupCustomVcs();
+  startVc247(); // rejoin the 24/7 voice channels
   checkScrimReminders();
   setInterval(checkScrimReminders, 30 * 1000);
 });
@@ -3669,6 +3686,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
           role
         );
       }
+
+      case '247':
+        return handleVc247Command(interaction);
 
       case 'av': {
         const user = interaction.options.getUser('user') ?? interaction.user;
@@ -5940,6 +5960,176 @@ async function buildRandomShipPayload(guild, userId) {
   const ids = userId ? [userId, ...(pickRandomMembers(guild, 1, [userId]) ?? [])] : pickRandomMembers(guild, 2);
   if (!ids || ids.length < 2) return { error: '😢 I have not seen enough members chatting yet. Try again after more people have talked!' };
   return { content: '🎲 **Random ship!**', ...(await buildShipPayload(guild, ids[0], ids[1], 'p')) };
+}
+
+// ---------- 24/7 voice channel ----------
+// The bot joins a voice channel and stays there (to "grind hours"). It rejoins by itself when it is kicked, moved,
+// disconnected or after a restart. Needs the packages: npm install @discordjs/voice tweetnacl
+let voiceLib = null;
+try {
+  voiceLib = require('@discordjs/voice');
+} catch {
+  console.warn('⚠️ @discordjs/voice is not installed, so the 24/7 voice feature is off. Run: npm install @discordjs/voice tweetnacl');
+}
+
+const VC247_FILE = path.join(__dirname, 'vc247.json');
+
+function loadVc247() {
+  try {
+    return JSON.parse(fs.readFileSync(VC247_FILE, 'utf8'));
+  } catch {
+    return {}; // file missing or invalid -> no 24/7 channels
+  }
+}
+
+function saveVc247() {
+  fs.writeFileSync(VC247_FILE, JSON.stringify(vc247, null, 2));
+}
+
+// Structure: { [guildId]: channelId }
+const vc247 = loadVc247();
+const vc247Busy = new Set(); // guilds that are reconnecting right now
+
+// Joins (or re-joins) the voice channel and waits until the connection is ready
+async function connect247(guild, channelId) {
+  const { joinVoiceChannel, entersState, VoiceConnectionStatus, getVoiceConnection } = voiceLib;
+  getVoiceConnection(guild.id)?.destroy(); // one connection per server, start clean
+
+  const connection = joinVoiceChannel({
+    channelId,
+    guildId: guild.id,
+    adapterCreator: guild.voiceAdapterCreator,
+    selfDeaf: true, // the bot does not need to hear anything
+    selfMute: false
+  });
+
+  connection.on(VoiceConnectionStatus.Disconnected, async () => {
+    try {
+      // moved to another channel? then it reconnects by itself
+      await Promise.race([entersState(connection, VoiceConnectionStatus.Signalling, 5000), entersState(connection, VoiceConnectionStatus.Connecting, 5000)]);
+    } catch {
+      // really disconnected (kicked or network problem) -> try again shortly
+      if (connection.state.status !== VoiceConnectionStatus.Destroyed) connection.destroy();
+      setTimeout(() => ensure247(guild.id), 5000);
+    }
+  });
+
+  try {
+    await entersState(connection, VoiceConnectionStatus.Ready, 20000);
+  } catch (err) {
+    if (connection.state.status !== VoiceConnectionStatus.Destroyed) connection.destroy();
+    throw err;
+  }
+  return connection;
+}
+
+// Makes sure the bot is in the saved 24/7 channel of this server
+async function ensure247(guildId) {
+  const channelId = vc247[guildId];
+  if (!voiceLib || !channelId || vc247Busy.has(guildId)) return;
+  const guild = client.guilds.cache.get(guildId);
+  if (!guild) return;
+
+  const channel = guild.channels.cache.get(channelId);
+  if (!channel) {
+    delete vc247[guildId]; // the channel was deleted
+    saveVc247();
+    return;
+  }
+
+  const { getVoiceConnection, VoiceConnectionStatus } = voiceLib;
+  const connection = getVoiceConnection(guildId);
+  const healthy = connection && connection.state.status !== VoiceConnectionStatus.Destroyed && guild.members.me?.voice.channelId === channelId;
+  if (healthy) return;
+
+  vc247Busy.add(guildId);
+  try {
+    await connect247(guild, channelId);
+    console.log(`🎧 24/7: joined ${channel.name} in ${guild.name}`);
+  } catch (err) {
+    console.error(`❌ 24/7: could not join ${channel.name} in ${guild.name} (will retry):`, err.message);
+  } finally {
+    vc247Busy.delete(guildId);
+  }
+}
+
+function startVc247() {
+  if (!voiceLib) return;
+  for (const guildId of Object.keys(vc247)) ensure247(guildId);
+  setInterval(() => {
+    for (const guildId of Object.keys(vc247)) ensure247(guildId);
+  }, 60 * 1000); // safety check every minute
+}
+
+// Kicked, moved away or disconnected -> go straight back
+client.on(Events.VoiceStateUpdate, (oldState, newState) => {
+  if (!voiceLib || newState.id !== client.user?.id) return;
+  const saved = vc247[newState.guild.id];
+  if (saved && newState.channelId !== saved) setTimeout(() => ensure247(newState.guild.id), 2000);
+});
+
+// The 24/7 channel was deleted -> forget it
+client.on(Events.ChannelDelete, (channel) => {
+  if (!channel.guildId || vc247[channel.guildId] !== channel.id) return;
+  delete vc247[channel.guildId];
+  saveVc247();
+  voiceLib?.getVoiceConnection(channel.guildId)?.destroy();
+});
+
+// /247 join [channel] | leave | status
+async function handleVc247Command(interaction) {
+  const sub = interaction.options.getSubcommand();
+  const guild = interaction.guild;
+  const savedId = vc247[guild.id];
+
+  if (sub === 'status') {
+    if (!savedId) return interaction.reply(hidden('📴 24/7 mode is off. An admin can turn it on with `/247 join`.'));
+    const inChannel = guild.members.me?.voice.channelId === savedId;
+    return interaction.reply({ content: `🎧 24/7 mode is on for <#${savedId}>. ${inChannel ? '✅ I am in the channel.' : '⏳ I am reconnecting...'}`, allowedMentions: { parse: [] } });
+  }
+
+  if (!isAdmin(interaction.member)) return interaction.reply(hidden('❌ Only admins can change the 24/7 voice channel.'));
+  if (!voiceLib) {
+    return interaction.reply(hidden('❌ The voice package is not installed on the bot. The owner must run `npm install @discordjs/voice tweetnacl` and restart the bot.'));
+  }
+
+  if (sub === 'leave') {
+    if (!savedId) return interaction.reply(hidden('📴 24/7 mode is already off.'));
+    delete vc247[guild.id];
+    saveVc247();
+    voiceLib.getVoiceConnection(guild.id)?.destroy();
+    logMod(guild, interaction.user, '24/7 voice disabled', `I left <#${savedId}> and will not rejoin.`);
+    return interaction.reply('👋 Left the voice channel. 24/7 mode is off.');
+  }
+
+  // join
+  const channel = interaction.options.getChannel('channel') ?? interaction.member.voice?.channel;
+  if (!channel) return interaction.reply(hidden('❌ Pick a voice channel with the `channel` option, or join one first.'));
+  if (channel.type !== ChannelType.GuildVoice) return interaction.reply(hidden('❌ That has to be a normal voice channel.'));
+  const customCfg = getCvc(guild.id);
+  if (customCfg.active[channel.id] || customCfg.creatorId === channel.id) {
+    return interaction.reply(hidden('❌ That is a custom voice channel (or the "Create VC" channel). Pick a permanent voice channel.'));
+  }
+  const need = [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.Connect];
+  if (!channel.permissionsFor(guild.members.me)?.has(need)) return interaction.reply(hidden('❌ I need the **View Channel** and **Connect** permissions in that voice channel.'));
+
+  await interaction.deferReply();
+  vc247[guild.id] = channel.id;
+  saveVc247();
+  vc247Busy.add(guild.id);
+  try {
+    await connect247(guild, channel.id);
+  } catch (err) {
+    console.error('❌ 24/7 join failed:', err);
+    return interaction.editReply('⚠️ I saved <#' + channel.id + '> but could not connect yet. I will keep retrying every minute. If it never works, make sure `@discordjs/voice` and `tweetnacl` are installed.');
+  } finally {
+    vc247Busy.delete(guild.id);
+  }
+  logMod(guild, interaction.user, '24/7 voice enabled', `I will stay in <#${channel.id}>.`);
+  return interaction.editReply({
+    embeds: [simpleEmbed('🎧 24/7 mode on', 0x2ecc71, `I joined <#${channel.id}> and will stay there. If I am kicked, moved or the bot restarts, I come back by myself.\nUse \`/247 leave\` to turn it off.`)],
+    allowedMentions: { parse: [] }
+  });
 }
 
 // ---------- Avatar (/av) ----------
