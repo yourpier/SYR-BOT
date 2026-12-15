@@ -2801,6 +2801,11 @@ const HELP_PAGES = [
       { cmd: '`/ping`', desc: 'Check if the bot is online.' },
       { cmd: '`/hello`', desc: 'The bot greets you.' },
       { cmd: '`/info`', desc: 'Shows info about the bot.' },
+      {
+        cmd: '`/afk [reason]`',
+        desc: 'Sets you as **AFK**. When someone mentions you, I tell them you are away and why. Send any message to come back and I will welcome you back.',
+        prefix: 'afk [reason]'
+      },
       { cmd: '`/link`', desc: 'Shows all the links and private servers.', prefix: 'link' },
       { cmd: '`/help`', desc: 'Shows this list of commands.', prefix: 'help' },
       {
@@ -3075,6 +3080,10 @@ const slashCommands = [
     .setName('randomship')
     .setDescription('Ship two random members 🎲')
     .addUserOption((o) => o.setName('user').setDescription('Ship this member with a random one (leave empty for two random members)')),
+  new SlashCommandBuilder()
+    .setName('afk')
+    .setDescription('Set yourself as AFK 💤 (people who mention you are told, and you are welcomed back when you talk)')
+    .addStringOption((o) => o.setName('reason').setDescription('Why you are away (optional)').setMaxLength(150)),
   new SlashCommandBuilder()
     .setName('family')
     .setDescription('Your family tree 🌳')
@@ -3636,6 +3645,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
           target,
           role
         );
+      }
+
+      case 'afk': {
+        const reason = setAfk(interaction.guildId, interaction.user.id, interaction.options.getString('reason'));
+        return interaction.reply({
+          content: `💤 <@${interaction.user.id}> is now AFK: **${escapeMd(reason)}**\nI will tell people who mention you, and welcome you back when you talk again.`,
+          allowedMentions: { parse: [] }
+        });
       }
 
       case 'marriage': {
@@ -5895,6 +5912,87 @@ async function buildRandomShipPayload(guild, userId) {
   return { content: '🎲 **Random ship!**', ...(await buildShipPayload(guild, ids[0], ids[1], 'p')) };
 }
 
+// ---------- AFK (like Dyno) ----------
+// /afk [reason] marks you as away. Anyone who mentions you is told you are AFK (and why).
+// The moment you send a message again you are welcomed back and the AFK status is removed.
+const AFK_FILE = path.join(__dirname, 'afk.json');
+
+function loadAfk() {
+  try {
+    return JSON.parse(fs.readFileSync(AFK_FILE, 'utf8'));
+  } catch {
+    return {}; // file missing or invalid -> nobody is AFK
+  }
+}
+
+function saveAfk() {
+  fs.writeFileSync(AFK_FILE, JSON.stringify(afkData, null, 2));
+}
+
+// Structure: { [guildId]: { [userId]: { reason, since } } }
+const afkData = loadAfk();
+const afkNoticeCooldown = new Map(); // `${channelId}:${userId}` -> last time we told people (stops spam when someone is mentioned many times)
+
+function setAfk(guildId, userId, reason) {
+  const clean = String(reason ?? '').replace(/\s+/g, ' ').trim().slice(0, 150) || 'AFK';
+  (afkData[guildId] ??= {})[userId] = { reason: clean, since: Date.now() };
+  saveAfk();
+  return clean;
+}
+
+function formatDuration(ms) {
+  const totalMinutes = Math.floor(ms / 60000);
+  if (totalMinutes < 1) return 'less than a minute';
+  const days = Math.floor(totalMinutes / 1440);
+  const hours = Math.floor((totalMinutes % 1440) / 60);
+  const minutes = totalMinutes % 60;
+  const parts = [];
+  if (days) parts.push(`${days} day${days === 1 ? '' : 's'}`);
+  if (hours) parts.push(`${hours} hour${hours === 1 ? '' : 's'}`);
+  if (minutes && parts.length < 2) parts.push(`${minutes} minute${minutes === 1 ? '' : 's'}`);
+  return parts.slice(0, 2).join(' and ');
+}
+
+// Runs on every server message: welcomes AFK members back and tells people when they mention someone who is AFK
+async function handleAfk(message) {
+  try {
+    const guildId = message.guild.id;
+    const users = afkData[guildId];
+    if (!users || Object.keys(users).length === 0) return;
+
+    // 1) the author was AFK and is back (the afk command itself does not count)
+    const mine = users[message.author.id];
+    if (mine && !/^`afk(\s|$)/i.test(message.content.trim())) {
+      delete users[message.author.id];
+      saveAfk();
+      const welcome = await message
+        .reply({
+          content: `👋 Welcome back <@${message.author.id}>! You were AFK for **${formatDuration(Date.now() - mine.since)}**.`,
+          allowedMentions: { parse: [], repliedUser: false }
+        })
+        .catch(() => null);
+      if (welcome) setTimeout(() => welcome.delete().catch(() => {}), 15000); // keep the chat clean
+    }
+
+    // 2) somebody mentioned (or replied to) a member who is AFK
+    const now = Date.now();
+    const lines = [];
+    for (const user of message.mentions.users.values()) {
+      const afk = users[user.id];
+      if (!afk || user.bot || user.id === message.author.id) continue;
+      const key = `${message.channel.id}:${user.id}`;
+      if (now - (afkNoticeCooldown.get(key) ?? 0) < 10000) continue;
+      afkNoticeCooldown.set(key, now);
+      const name = message.guild.members.cache.get(user.id)?.displayName ?? user.username;
+      lines.push(`💤 **${escapeMd(name)}** is AFK: ${escapeMd(afk.reason)} — <t:${Math.floor(afk.since / 1000)}:R>`);
+      if (lines.length >= 5) break;
+    }
+    if (lines.length) await message.reply({ content: lines.join('\n'), allowedMentions: { parse: [], repliedUser: false } });
+  } catch (err) {
+    console.error('❌ AFK handler failed:', err);
+  }
+}
+
 // ---------- Prefix (!) commands ----------
 client.on(Events.MessageCreate, async (message) => {
   if (message.author.bot) return;
@@ -5902,6 +6000,8 @@ client.on(Events.MessageCreate, async (message) => {
 
   // Honeypot: kick anyone who chats in the honeypot channel (admins are ignored)
   if (await handleHoneypot(message)) return;
+
+  await handleAfk(message); // AFK welcome-back and "this person is AFK" notices
 
   const command = message.content.trim().split(/\s+/)[0].toLowerCase();
 
@@ -6105,6 +6205,15 @@ client.on(Events.MessageCreate, async (message) => {
     const problem = familyRequestError(message.guild, message.author, target, role);
     if (problem) return message.reply({ content: problem, allowedMentions: { parse: [] } });
     return startFamilyRequest((payload) => message.reply(payload), message.guild, message.author, target, role);
+  }
+
+  // !afk [reason]
+  if (command === '`afk') {
+    const reason = setAfk(message.guild.id, message.author.id, message.content.trim().replace(/^\S+\s*/, ''));
+    return message.reply({
+      content: `💤 <@${message.author.id}> is now AFK: **${escapeMd(reason)}**\nI will tell people who mention you, and welcome you back when you talk again.`,
+      allowedMentions: { parse: [] }
+    });
   }
 
   // !marriage [@user]
