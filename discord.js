@@ -2968,7 +2968,7 @@ const HELP_PAGES = [
       { cmd: '`/cancelscrim`', desc: 'Removes a scrim announcement by its scrim ID.', prefix: 'cancelscrim [scrimid]' },
       {
         cmd: '`/247 join [channel]`',
-        desc: 'Makes the bot join a voice channel and **stay there 24/7**, for example to grind hours. It rejoins by itself if it is kicked, moved or the bot restarts. Leave the channel empty to use the one you are in.',
+        desc: 'Makes the bot join a voice channel and **stay there 24/7**, for example to grind hours. It works in normal voice channels **and custom voice channels** (a custom channel will not delete itself while I am in it). It rejoins by itself if it is kicked, moved or the bot restarts. Leave the channel empty to use the one you are in.',
         note: 'Also: `/247 leave` turns it off and `/247 status` shows where it is staying. Needs the `@discordjs/voice` and `tweetnacl` packages.'
       },
       {
@@ -4486,7 +4486,7 @@ async function cleanupCustomVcs() {
       if (!ch) {
         delete cfg.active[id];
         changed = true;
-      } else if (ch.members.size === 0) {
+      } else if (ch.members.size === 0 && vc247[guildId] !== id) {
         await ch.delete('Custom voice channel is empty').catch(() => {});
         delete cfg.active[id];
         changed = true;
@@ -4507,7 +4507,7 @@ client.on(Events.VoiceStateUpdate, async (oldState, newState) => {
     }
 
     // Left a custom channel -> delete it when it is empty
-    if (oldState.channelId && cfg.active?.[oldState.channelId]) {
+    if (oldState.channelId && cfg.active?.[oldState.channelId] && vc247[newState.guild.id] !== oldState.channelId) {
       const ch = newState.guild.channels.cache.get(oldState.channelId);
       if (!ch) {
         delete cfg.active[oldState.channelId];
@@ -6076,6 +6076,13 @@ client.on(Events.ChannelDelete, (channel) => {
   voiceLib?.getVoiceConnection(channel.guildId)?.destroy();
 });
 
+// A custom voice channel that only the bot is left in is deleted (custom channels never stay empty)
+async function releaseCustomVc(guild, channelId) {
+  if (!getCvc(guild.id).active[channelId]) return;
+  const channel = guild.channels.cache.get(channelId);
+  if (channel && [...channel.members.values()].every((m) => m.user.bot)) await removeCustomVc(guild, channel);
+}
+
 // /247 join [channel] | leave | status
 async function handleVc247Command(interaction) {
   const sub = interaction.options.getSubcommand();
@@ -6099,6 +6106,7 @@ async function handleVc247Command(interaction) {
     saveVc247();
     voiceLib.getVoiceConnection(guild.id)?.destroy();
     logMod(guild, interaction.user, '24/7 voice disabled', `I left <#${savedId}> and will not rejoin.`);
+    await releaseCustomVc(guild, savedId); // a custom channel nobody is in anymore goes away
     return interaction.reply('👋 Left the voice channel. 24/7 mode is off.');
   }
 
@@ -6107,13 +6115,19 @@ async function handleVc247Command(interaction) {
   if (!channel) return interaction.reply(hidden('❌ Pick a voice channel with the `channel` option, or join one first.'));
   if (channel.type !== ChannelType.GuildVoice) return interaction.reply(hidden('❌ That has to be a normal voice channel.'));
   const customCfg = getCvc(guild.id);
-  if (customCfg.active[channel.id] || customCfg.creatorId === channel.id) {
-    return interaction.reply(hidden('❌ That is a custom voice channel (or the "Create VC" channel). Pick a permanent voice channel.'));
+  const isCustomVc = Boolean(customCfg.active[channel.id]);
+  if (customCfg.creatorId === channel.id) {
+    return interaction.reply(hidden('❌ That is the "➕ Create VC" channel, people only pass through it. Pick a normal voice channel or a custom voice channel.'));
   }
   const need = [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.Connect];
-  if (!channel.permissionsFor(guild.members.me)?.has(need)) return interaction.reply(hidden('❌ I need the **View Channel** and **Connect** permissions in that voice channel.'));
+  if (!channel.permissionsFor(guild.members.me)?.has(need)) {
+    return interaction.reply(
+      hidden(`❌ I need the **View Channel** and **Connect** permissions in that voice channel.${isCustomVc ? ' (The owner can let me in with `/vc permit`, or you can give my role the permissions.)' : ''}`)
+    );
+  }
 
   await interaction.deferReply();
+  const previousId = savedId;
   vc247[guild.id] = channel.id;
   saveVc247();
   vc247Busy.add(guild.id);
@@ -6126,8 +6140,10 @@ async function handleVc247Command(interaction) {
     vc247Busy.delete(guild.id);
   }
   logMod(guild, interaction.user, '24/7 voice enabled', `I will stay in <#${channel.id}>.`);
+  if (previousId && previousId !== channel.id) await releaseCustomVc(guild, previousId); // the old custom channel is no longer needed
+  const customNote = isCustomVc ? '\n📌 This is a custom voice channel, so it will **not delete itself** while I am in it.' : '';
   return interaction.editReply({
-    embeds: [simpleEmbed('🎧 24/7 mode on', 0x2ecc71, `I joined <#${channel.id}> and will stay there. If I am kicked, moved or the bot restarts, I come back by myself.\nUse \`/247 leave\` to turn it off.`)],
+    embeds: [simpleEmbed('🎧 24/7 mode on', 0x2ecc71, `I joined <#${channel.id}> and will stay there. If I am kicked, moved or the bot restarts, I come back by myself.${customNote}\nUse \`/247 leave\` to turn it off.`)],
     allowedMentions: { parse: [] }
   });
 }
