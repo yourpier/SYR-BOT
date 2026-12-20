@@ -2820,6 +2820,11 @@ const HELP_PAGES = [
         note: 'The prefix version also deletes your original message (needs Manage Messages).'
       },
       {
+        cmd: '`/dmconfess message [server]`',
+        desc: 'Send an anonymous confession **from a DM with me**, so nobody sees you typing it. Admins review it first, and it is logged in the confess log. If we share more than one server, pick it with `server`. I DM you the result.',
+        note: 'Open a DM with me and type `/dmconfess`. Works only where confessions are turned on.'
+      },
+      {
         cmd: '`/vc ...`',
         desc: 'Manage your **custom voice channel**. Join the **➕ Create VC** channel to get your own, and a button panel is posted in it. It deletes itself when everyone leaves.',
         note: 'Options: `panel` `name` `limit` `lock` `unlock` `hide` `unhide` `permit` `reject` `kick` `transfer` `claim` `info`'
@@ -3193,6 +3198,12 @@ const slashCommands = [
     .setDescription('See who someone is married to')
     .addUserOption((o) => o.setName('user').setDescription('Member to check (default: you)')),
   new SlashCommandBuilder()
+    .setName('dmconfess')
+    .setDescription('Send an anonymous confession from a DM with me (an admin must approve it first)')
+    .setDMPermission(true) // this is the one command that also works in DMs
+    .addStringOption((o) => o.setName('message').setDescription('Your confession (posted anonymously if approved)').setRequired(true).setMaxLength(1000))
+    .addStringOption((o) => o.setName('server').setDescription('Which server it is for (only needed if we share more than one)').setAutocomplete(true)),
+  new SlashCommandBuilder()
     .setName('confess')
     .setDescription('Confess a message anonymously')
     .addStringOption((o) =>
@@ -3422,9 +3433,15 @@ const slashCommands = [
 async function registerSlashCommands() {
   try {
     if (process.env.GUILD_ID) {
-      const done = await client.application.commands.set(slashCommands, process.env.GUILD_ID);
-      console.log('✅ Slash commands registered for your server.');
-      console.log(`   ${[...done.values()].map((c) => '/' + c.name).join(', ')}`);
+      // Commands that must work in DMs (like /dmconfess) can only be global, the rest stay instant for your server
+      const globalOnly = new Set(['dmconfess']);
+      const done = await client.application.commands.set(
+        slashCommands.filter((c) => !globalOnly.has(c.name)),
+        process.env.GUILD_ID
+      );
+      await client.application.commands.set(slashCommands.filter((c) => globalOnly.has(c.name)));
+      console.log('✅ Slash commands registered for your server (and /dmconfess globally so it works in DMs).');
+      console.log(`   ${[...done.values()].map((c) => '/' + c.name).join(', ')}, /dmconfess`);
     } else {
       const done = await client.application.commands.set(slashCommands);
       console.log('✅ Slash commands registered globally (can take a while to appear).');
@@ -3451,6 +3468,17 @@ client.on(Events.InteractionCreate, async (interaction) => {
   try {
     // Autocomplete: list active scrims for /cancelscrim
     if (interaction.isAutocomplete()) {
+      // /dmconfess server: the servers we share where confessions are on
+      if (interaction.commandName === 'dmconfess') {
+        const typed = String(interaction.options.getFocused()).toLowerCase();
+        const guilds = await dmConfessGuilds(interaction.user);
+        return interaction.respond(
+          guilds
+            .filter((g) => g.name.toLowerCase().includes(typed))
+            .slice(0, 25)
+            .map((g) => ({ name: g.name.slice(0, 100), value: g.id }))
+        );
+      }
       if (interaction.commandName !== 'cancelscrim' || !interaction.guildId) {
         return interaction.respond([]);
       }
@@ -3544,6 +3572,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
 
     if (!interaction.isChatInputCommand()) return;
+
+    if (interaction.commandName === 'dmconfess') return handleDmConfess(interaction); // works in DMs and in servers
 
     if (!interaction.inGuild()) {
       return interaction.reply(hidden('❌ Please use this command in a server.'));
@@ -4557,7 +4587,7 @@ function loadPending() {
   }
 }
 
-// Structure: { [id]: { guildId, channelId, authorId, text } }
+// Structure: { [id]: { guildId, channelId, authorId, text, via } }  (via = 'dm' for /dmconfess)
 const pendingConfessions = loadPending();
 const reviewingConfessions = new Set(); // ids being reviewed right now (stops two admins clicking at once)
 
@@ -4579,7 +4609,7 @@ async function confessSubmitError(guild, authorId) {
 }
 
 // Sends the confession to the review thread. Returns { ok: true } or { error }.
-async function submitConfession(guild, author, channel, text) {
+async function submitConfession(guild, author, channel, text, via = 'channel') {
   const error = await confessSubmitError(guild, author.id);
   if (error) return { error };
   const thread = await getLogThread(guild, 'confess');
@@ -4592,6 +4622,7 @@ async function submitConfession(guild, author, channel, text) {
     .addFields(
       { name: 'Author', value: userLabel(author).slice(0, 1024) },
       { name: 'Will be posted in', value: `<#${channel.id}>`, inline: true },
+      ...(via === 'dm' ? [{ name: 'Sent via', value: '📩 Bot DM (`/dmconfess`)', inline: true }] : []),
       { name: 'ID', value: id, inline: true }
     )
     .setTimestamp();
@@ -4607,9 +4638,55 @@ async function submitConfession(guild, author, channel, text) {
     return { error: '❌ I could not send your confession to the admins. Please try again later.' };
   }
 
-  pendingConfessions[id] = { guildId: guild.id, channelId: channel.id, authorId: author.id, text };
+  pendingConfessions[id] = { guildId: guild.id, channelId: channel.id, authorId: author.id, text, via };
   savePending();
   return { ok: true };
+}
+
+// Servers where the user and the bot are both members and confessions are turned on
+async function dmConfessGuilds(user) {
+  const checks = [...client.guilds.cache.values()]
+    .filter((g) => settings[g.id]?.confessEnabled && settings[g.id]?.confessChannelId)
+    .map(async (g) => {
+      const member = g.members.cache.get(user.id) ?? (await g.members.fetch(user.id).catch(() => null));
+      return member ? g : null;
+    });
+  return (await Promise.all(checks)).filter(Boolean);
+}
+
+// /dmconfess: works in a DM with the bot (nobody can see you typing it) and also in a server.
+// It goes through the same approval as /confess: the admins see it in the confess log thread with the author, and the
+// decision is logged. Only approved confessions are posted, anonymously.
+async function handleDmConfess(interaction) {
+  const text = interaction.options.getString('message', true).trim();
+  if (!text) return interaction.reply(hidden('❌ Write your confession.'));
+
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
+  let guild = null;
+  if (interaction.inGuild()) {
+    guild = interaction.guild;
+  } else {
+    const guilds = await dmConfessGuilds(interaction.user);
+    const picked = interaction.options.getString('server');
+    if (picked) guild = guilds.find((g) => g.id === picked) ?? null;
+    else if (guilds.length === 1) guild = guilds[0];
+
+    if (!guild) {
+      if (picked) return interaction.editReply('❌ Confessions are not available for that server (are we both in it, and are confessions turned on?).');
+      if (!guilds.length) return interaction.editReply('❌ I could not find a server we are both in where confessions are turned on.');
+      return interaction.editReply(`❌ We share more than one server. Pick one with the \`server\` option: ${guilds.map((g) => `**${g.name}**`).join(', ')}.`);
+    }
+  }
+
+  const config = settings[guild.id];
+  if (!config?.confessEnabled || !config.confessChannelId) return interaction.editReply(`❌ Confessions are turned off in **${guild.name}**.`);
+
+  const result = await submitConfession(guild, interaction.user, { id: config.confessChannelId }, text, 'dm');
+  if (result.error) return interaction.editReply(result.error);
+  return interaction.editReply(
+    `✅ Your confession was sent to the admins of **${guild.name}** for review. If it is approved it will be posted anonymously in <#${config.confessChannelId}>, and I will DM you the result.`
+  );
 }
 
 // Approve / Decline buttons
@@ -4657,6 +4734,20 @@ async function handleConfessionReview(interaction) {
       .addFields({ name: approve ? 'Approved by' : 'Declined by', value: userLabel(interaction.user).slice(0, 1024) });
     if (postedUrl) embed.addFields({ name: 'Posted confession', value: `[Jump to message](${postedUrl})` });
     await interaction.editReply({ embeds: [embed], components: [] });
+
+    // Confessions sent by DM: tell the author what happened (nobody else sees this)
+    if (entry.via === 'dm') {
+      client.users
+        .fetch(entry.authorId)
+        .then((u) =>
+          u.send(
+            approve
+              ? `✅ Your confession to **${interaction.guild.name}** was approved and posted anonymously in <#${entry.channelId}>.`
+              : `❌ Your confession to **${interaction.guild.name}** was declined by the admins.`
+          )
+        )
+        .catch(() => {}); // DMs closed -> fine
+    }
 
     // The mod log gets the decision but NOT the author, so confessions stay anonymous outside the review thread
     logMod(
