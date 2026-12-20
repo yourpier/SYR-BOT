@@ -2802,6 +2802,12 @@ const HELP_PAGES = [
       { cmd: '`/hello`', desc: 'The bot greets you.' },
       { cmd: '`/info`', desc: 'Shows info about the bot.' },
       {
+        cmd: '`/snipe`',
+        desc: 'Shows the messages that were **deleted in this channel in the last minute** (up to 5, newest first) with who wrote them, the text and any attachments.',
+        prefix: 'snipe',
+        note: 'Confession messages are never shown.'
+      },
+      {
         cmd: '`/av [user]`',
         desc: "Shows a member's avatar in full size with download links (PNG, JPG, WEBP, GIF). If they have a different **server avatar**, you can switch between the two.",
         prefix: 'av [@user]'
@@ -2820,9 +2826,9 @@ const HELP_PAGES = [
         note: 'The prefix version also deletes your original message (needs Manage Messages).'
       },
       {
-        cmd: '`/dmconfess message [server]`',
-        desc: 'Send an anonymous confession **from a DM with me**, so nobody sees you typing it. Admins review it first, and it is logged in the confess log. If we share more than one server, pick it with `server`. I DM you the result.',
-        note: 'Open a DM with me and type `/dmconfess`. Works only where confessions are turned on.'
+        cmd: '`/dmconfess user message [server]`',
+        desc: 'Sends an **anonymous message to a member\'s DM**. An admin must **approve** it first (it is logged in the confess log with the author), and then I DM it to them without saying who wrote it. I DM you the result.',
+        note: 'Works in a DM with me too, so nobody sees you typing it. If we share more than one server, pick it with `server`.'
       },
       {
         cmd: '`/vc ...`',
@@ -3197,12 +3203,14 @@ const slashCommands = [
     .setName('marriage')
     .setDescription('See who someone is married to')
     .addUserOption((o) => o.setName('user').setDescription('Member to check (default: you)')),
+  new SlashCommandBuilder().setName('snipe').setDescription('Shows the messages deleted in this channel in the last minute'),
   new SlashCommandBuilder()
     .setName('dmconfess')
-    .setDescription('Send an anonymous confession from a DM with me (an admin must approve it first)')
+    .setDescription('Send an anonymous message to a member\'s DM (an admin approves it first)')
     .setDMPermission(true) // this is the one command that also works in DMs
-    .addStringOption((o) => o.setName('message').setDescription('Your confession (posted anonymously if approved)').setRequired(true).setMaxLength(1000))
-    .addStringOption((o) => o.setName('server').setDescription('Which server it is for (only needed if we share more than one)').setAutocomplete(true)),
+    .addUserOption((o) => o.setName('user').setDescription('The member who will get the anonymous DM').setRequired(true))
+    .addStringOption((o) => o.setName('message').setDescription('Your confession (sent anonymously if approved)').setRequired(true).setMaxLength(1000))
+    .addStringOption((o) => o.setName('server').setDescription('Which server (only needed when you use this in a DM and we share more than one)').setAutocomplete(true)),
   new SlashCommandBuilder()
     .setName('confess')
     .setDescription('Confess a message anonymously')
@@ -3471,7 +3479,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       // /dmconfess server: the servers we share where confessions are on
       if (interaction.commandName === 'dmconfess') {
         const typed = String(interaction.options.getFocused()).toLowerCase();
-        const guilds = await dmConfessGuilds(interaction.user);
+        const guilds = await dmConfessGuilds(interaction.user, interaction.options.get('user')?.value);
         return interaction.respond(
           guilds
             .filter((g) => g.name.toLowerCase().includes(typed))
@@ -3715,6 +3723,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
           target,
           role
         );
+      }
+
+      case 'snipe': {
+        const payload = buildSnipePayload(interaction.channelId);
+        if (!payload) return interaction.reply(hidden('🫥 Nothing was deleted in this channel in the last minute.'));
+        return interaction.reply(payload);
       }
 
       case '247':
@@ -4587,7 +4601,7 @@ function loadPending() {
   }
 }
 
-// Structure: { [id]: { guildId, channelId, authorId, text, via } }  (via = 'dm' for /dmconfess)
+// Structure: { [id]: { guildId, channelId, authorId, targetId, text, via } }  (via = 'dm' for /dmconfess: it is DMed to targetId, not posted in a channel)
 const pendingConfessions = loadPending();
 const reviewingConfessions = new Set(); // ids being reviewed right now (stops two admins clicking at once)
 
@@ -4643,49 +4657,104 @@ async function submitConfession(guild, author, channel, text, via = 'channel') {
   return { ok: true };
 }
 
-// Servers where the user and the bot are both members and confessions are turned on
-async function dmConfessGuilds(user) {
+// Servers where the author, the target (if known) and the bot are all members and the confess log (review thread) is set up
+async function dmConfessGuilds(user, targetId = null) {
   const checks = [...client.guilds.cache.values()]
-    .filter((g) => settings[g.id]?.confessEnabled && settings[g.id]?.confessChannelId)
+    .filter((g) => logConfig[g.id]?.confess)
     .map(async (g) => {
-      const member = g.members.cache.get(user.id) ?? (await g.members.fetch(user.id).catch(() => null));
-      return member ? g : null;
+      const inGuild = async (id) => g.members.cache.get(id) ?? (await g.members.fetch(id).catch(() => null));
+      if (!(await inGuild(user.id))) return null;
+      if (targetId && !(await inGuild(targetId))) return null;
+      return g;
     });
   return (await Promise.all(checks)).filter(Boolean);
 }
 
-// /dmconfess: works in a DM with the bot (nobody can see you typing it) and also in a server.
-// It goes through the same approval as /confess: the admins see it in the confess log thread with the author, and the
-// decision is logged. Only approved confessions are posted, anonymously.
+// Sends the anonymous DM to the admins for approval. Nothing reaches the target until an admin presses Approve.
+async function submitDmConfession(guild, author, target, text) {
+  const error = await confessSubmitError(guild, author.id);
+  if (error) return { error };
+  const thread = await getLogThread(guild, 'confess');
+
+  const id = crypto.randomBytes(4).toString('hex');
+  const embed = new EmbedBuilder()
+    .setTitle('🤫 Anonymous DM waiting for approval')
+    .setColor(0xf1c40f)
+    .setDescription(text.slice(0, 4000))
+    .addFields(
+      { name: 'Author', value: userLabel(author).slice(0, 1024) },
+      { name: 'Will be sent to', value: `<@${target.id}> — ${userLabel(target)}`.slice(0, 1024) },
+      { name: 'ID', value: id, inline: true }
+    )
+    .setTimestamp();
+  const row = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(`cfs:a:${id}`).setLabel('Approve').setStyle(ButtonStyle.Success).setEmoji('✅'),
+    new ButtonBuilder().setCustomId(`cfs:d:${id}`).setLabel('Decline').setStyle(ButtonStyle.Danger).setEmoji('❌')
+  );
+  try {
+    await thread.send({ embeds: [embed], components: [row], allowedMentions: { parse: [] } });
+  } catch (err) {
+    console.error('❌ Could not send the DM confession for review:', err);
+    return { error: '❌ I could not send your message to the admins. Please try again later.' };
+  }
+
+  pendingConfessions[id] = { guildId: guild.id, authorId: author.id, targetId: target.id, text, via: 'dm' };
+  savePending();
+  return { ok: true };
+}
+
+// Delivers an approved confession to the target's DM, without saying who wrote it
+async function deliverDmConfession(guild, entry) {
+  const user = await client.users.fetch(entry.targetId).catch(() => null);
+  if (!user) return { error: 'I could not find that member any more.' };
+  const embed = new EmbedBuilder()
+    .setTitle('🤫 You got an anonymous message')
+    .setColor(0x9b59b6)
+    .setDescription(entry.text.slice(0, 4000))
+    .setFooter({ text: `Sent anonymously through ${guild.name} • the admins approved it before it was sent` })
+    .setTimestamp();
+  try {
+    await user.send({ embeds: [embed] });
+    return { ok: true, user };
+  } catch {
+    return { error: `I could not DM <@${entry.targetId}>. Their DMs may be closed.` };
+  }
+}
+
+// /dmconfess user message: an anonymous message that is DMed to the target once an admin approves it.
+// Works in a DM with the bot (nobody sees you typing it) and in a server. The admins see who wrote it in the
+// confess log thread, and the decision is logged.
 async function handleDmConfess(interaction) {
+  const target = interaction.options.getUser('user', true);
   const text = interaction.options.getString('message', true).trim();
-  if (!text) return interaction.reply(hidden('❌ Write your confession.'));
+  if (!text) return interaction.reply(hidden('❌ Write your message.'));
+  if (target.bot) return interaction.reply(hidden('🤖 Bots cannot read confessions. Pick a real member.'));
+  if (target.id === interaction.user.id) return interaction.reply(hidden('❌ You cannot send an anonymous message to yourself.'));
 
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
   let guild = null;
   if (interaction.inGuild()) {
     guild = interaction.guild;
+    const member = await guild.members.fetch(target.id).catch(() => null);
+    if (!member) return interaction.editReply(`❌ **${target.username}** is not in **${guild.name}**.`);
   } else {
-    const guilds = await dmConfessGuilds(interaction.user);
+    const guilds = await dmConfessGuilds(interaction.user, target.id);
     const picked = interaction.options.getString('server');
     if (picked) guild = guilds.find((g) => g.id === picked) ?? null;
     else if (guilds.length === 1) guild = guilds[0];
 
     if (!guild) {
-      if (picked) return interaction.editReply('❌ Confessions are not available for that server (are we both in it, and are confessions turned on?).');
-      if (!guilds.length) return interaction.editReply('❌ I could not find a server we are both in where confessions are turned on.');
+      if (picked) return interaction.editReply('❌ I cannot use that server (are you, me and them all in it, and is the confess log set up?).');
+      if (!guilds.length) return interaction.editReply(`❌ I could not find a server that you, **${target.username}** and I are all in, with the confess log set up by an admin.`);
       return interaction.editReply(`❌ We share more than one server. Pick one with the \`server\` option: ${guilds.map((g) => `**${g.name}**`).join(', ')}.`);
     }
   }
 
-  const config = settings[guild.id];
-  if (!config?.confessEnabled || !config.confessChannelId) return interaction.editReply(`❌ Confessions are turned off in **${guild.name}**.`);
-
-  const result = await submitConfession(guild, interaction.user, { id: config.confessChannelId }, text, 'dm');
+  const result = await submitDmConfession(guild, interaction.user, target, text);
   if (result.error) return interaction.editReply(result.error);
   return interaction.editReply(
-    `✅ Your confession was sent to the admins of **${guild.name}** for review. If it is approved it will be posted anonymously in <#${config.confessChannelId}>, and I will DM you the result.`
+    `✅ Your message for **${target.username}** was sent to the admins of **${guild.name}** for review. If it is approved I will DM it to them anonymously, and I will DM you the result.`
   );
 }
 
@@ -4710,7 +4779,11 @@ async function handleConfessionReview(interaction) {
     const approve = action === 'a';
     let postedUrl = null;
 
-    if (approve) {
+    if (approve && entry.targetId) {
+      // anonymous DM confession: send it to the target. If that fails it stays pending so an admin can try again or decline.
+      const delivered = await deliverDmConfession(interaction.guild, entry);
+      if (delivered.error) return interaction.followUp({ ...hidden(`❌ ${delivered.error} It stays pending: try again later or decline it.`), allowedMentions: { parse: [] } });
+    } else if (approve) {
       const target = await client.channels.fetch(entry.channelId).catch(() => null);
       const sent = target?.isTextBased?.()
         ? await target.send({ embeds: [buildConfessionEmbed(entry.text)], allowedMentions: { parse: [] } }).catch((err) => {
@@ -4733,17 +4806,22 @@ async function handleConfessionReview(interaction) {
       .setColor(approve ? 0x2ecc71 : 0xe74c3c)
       .addFields({ name: approve ? 'Approved by' : 'Declined by', value: userLabel(interaction.user).slice(0, 1024) });
     if (postedUrl) embed.addFields({ name: 'Posted confession', value: `[Jump to message](${postedUrl})` });
+    if (approve && entry.targetId) embed.addFields({ name: 'Delivered', value: '📩 Sent to the target by DM, anonymously' });
     await interaction.editReply({ embeds: [embed], components: [] });
 
-    // Confessions sent by DM: tell the author what happened (nobody else sees this)
+    // Confessions sent with /dmconfess: tell the author what happened (nobody else sees this)
     if (entry.via === 'dm') {
       client.users
         .fetch(entry.authorId)
         .then((u) =>
           u.send(
-            approve
-              ? `✅ Your confession to **${interaction.guild.name}** was approved and posted anonymously in <#${entry.channelId}>.`
-              : `❌ Your confession to **${interaction.guild.name}** was declined by the admins.`
+            entry.targetId
+              ? approve
+                ? `✅ Your anonymous message to <@${entry.targetId}> in **${interaction.guild.name}** was approved and delivered.`
+                : `❌ Your anonymous message to <@${entry.targetId}> in **${interaction.guild.name}** was declined by the admins, so it was not sent.`
+              : approve
+                ? `✅ Your confession to **${interaction.guild.name}** was approved and posted anonymously in <#${entry.channelId}>.`
+                : `❌ Your confession to **${interaction.guild.name}** was declined by the admins.`
           )
         )
         .catch(() => {}); // DMs closed -> fine
@@ -4754,7 +4832,11 @@ async function handleConfessionReview(interaction) {
       interaction.guild,
       interaction.user,
       approve ? 'Confession approved' : 'Confession declined',
-      approve ? `Confession \`${id}\` was approved and posted in <#${entry.channelId}>.` : `Confession \`${id}\` was declined.`,
+      approve
+        ? entry.targetId
+          ? `Anonymous DM confession \`${id}\` was approved and delivered.`
+          : `Confession \`${id}\` was approved and posted in <#${entry.channelId}>.`
+        : `Confession \`${id}\` was declined.`,
       approve ? 0x2ecc71 : 0xe74c3c
     );
   } catch (err) {
@@ -6053,6 +6135,67 @@ async function buildRandomShipPayload(guild, userId) {
   return { content: '🎲 **Random ship!**', ...(await buildShipPayload(guild, ids[0], ids[1], 'p')) };
 }
 
+// ---------- Snipe (/snipe) ----------
+// Remembers messages that were deleted in the last minute so /snipe can show them again.
+// Kept in memory only (never saved to disk) and forgotten after a minute.
+const SNIPE_WINDOW_MS = 60 * 1000;
+const snipeCache = new Map(); // channelId -> newest first: [{ authorName, avatar, content, attachments, deletedAt }]
+
+client.on(Events.MessageDelete, (message) => {
+  try {
+    if (!message.guild || message.partial || !message.author || message.author.bot) return; // unknown author = we never saw the message
+    const content = message.content ?? '';
+    if (/^`confess(\s|$)/i.test(content.trim())) return; // the bot deletes confession commands to keep the author secret
+    if (honeypots[message.guild.id] === message.channelId) return; // honeypot messages are cleaned up on purpose
+    const attachments = [...message.attachments.values()].map((a) => ({ name: a.name ?? 'file', url: a.url, isImage: Boolean(a.contentType?.startsWith('image/')) }));
+    if (!content.trim() && !attachments.length) return;
+
+    const list = snipeCache.get(message.channelId) ?? [];
+    list.unshift({
+      authorName: message.member?.displayName ?? message.author.username,
+      avatar: message.author.displayAvatarURL({ size: 128 }),
+      content,
+      attachments,
+      deletedAt: Date.now()
+    });
+    snipeCache.set(message.channelId, list.slice(0, 10));
+  } catch (err) {
+    console.error('❌ Snipe cache failed:', err);
+  }
+});
+
+// Forget anything older than a minute
+setInterval(() => {
+  const now = Date.now();
+  for (const [channelId, list] of snipeCache) {
+    const fresh = list.filter((e) => now - e.deletedAt <= SNIPE_WINDOW_MS);
+    if (fresh.length) snipeCache.set(channelId, fresh);
+    else snipeCache.delete(channelId);
+  }
+}, 30 * 1000);
+
+// The messages deleted in this channel during the last minute (up to 5, newest first), or null when there are none
+function buildSnipePayload(channelId) {
+  const now = Date.now();
+  const list = (snipeCache.get(channelId) ?? []).filter((e) => now - e.deletedAt <= SNIPE_WINDOW_MS).slice(0, 5);
+  if (!list.length) return null;
+
+  const embeds = list.map((e) => {
+    const embed = new EmbedBuilder()
+      .setColor(0xe74c3c)
+      .setAuthor({ name: e.authorName, iconURL: e.avatar })
+      .setDescription(e.content.trim() ? e.content.slice(0, 1000) : '*(no text)*')
+      .setFooter({ text: `🗑️ Deleted ${Math.max(1, Math.round((now - e.deletedAt) / 1000))}s ago` });
+    const firstImage = e.attachments.find((a) => a.isImage);
+    if (firstImage) embed.setImage(firstImage.url);
+    if (e.attachments.length) {
+      embed.addFields({ name: '📎 Attachments', value: e.attachments.map((a) => `[${a.name}](${a.url})`).join('\n').slice(0, 1024) });
+    }
+    return embed;
+  });
+  return { content: `👀 **${list.length}** message${list.length === 1 ? '' : 's'} deleted in the last minute (newest first):`, embeds, allowedMentions: { parse: [] } };
+}
+
 // ---------- 24/7 voice channel ----------
 // The bot joins a voice channel and stays there (to "grind hours"). It rejoins by itself when it is kicked, moved,
 // disconnected or after a restart. Needs the packages: npm install @discordjs/voice tweetnacl
@@ -6644,6 +6787,12 @@ client.on(Events.MessageCreate, async (message) => {
     const problem = familyRequestError(message.guild, message.author, target, role);
     if (problem) return message.reply({ content: problem, allowedMentions: { parse: [] } });
     return startFamilyRequest((payload) => message.reply(payload), message.guild, message.author, target, role);
+  }
+
+  // !snipe
+  if (command === '`snipe') {
+    const payload = buildSnipePayload(message.channel.id);
+    return message.reply(payload ?? '🫥 Nothing was deleted in this channel in the last minute.');
   }
 
   // !av [@user | user id]
