@@ -51,7 +51,10 @@ const client = new Client({
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
     GatewayIntentBits.GuildVoiceStates, // lets custom voice channels see who joins and leaves a voice channel
-    GatewayIntentBits.GuildModeration // lets the mod log see bans, kicks and timeouts (not a privileged intent)
+    GatewayIntentBits.GuildModeration, // lets the mod log see bans, kicks and timeouts (not a privileged intent)
+    // Anti-nuke needs to SEE members joining (raid protection). This is a privileged intent: turn on "Server Members Intent" in
+    // the Discord Developer Portal -> Bot. If the bot refuses to start ("disallowed intents"), add DISABLE_MEMBERS_INTENT=true to your .env.
+    ...(process.env.DISABLE_MEMBERS_INTENT === 'true' ? [] : [GatewayIntentBits.GuildMembers])
   ],
   // Lets message delete/edit events fire even for messages sent before the bot started
   partials: [Partials.Message, Partials.Channel]
@@ -2978,6 +2981,15 @@ const HELP_PAGES = [
       },
       { cmd: '`/cancelscrim`', desc: 'Removes a scrim announcement by its scrim ID.', prefix: 'cancelscrim [scrimid]' },
       {
+        cmd: '`/antinuke on` / `off`',
+        desc: 'Turns **anti-nuke** on or off. When on it stops: **raids** (lots of new accounts joining → invites paused, server locked down, raiders kicked), **spam raids** (many accounts sending the same message or tokens → channel locked, spam deleted), and **nukes** (mass deleting channels or roles, mass bans, mass channel creation → account stripped of roles, nuke **bots quarantined**, deleted channels **restored** with permissions and recent messages, channels the nuker made deleted).',
+        note: 'Also: `/antinuke status`, `/antinuke trust|untrust user`. The server owner is always trusted.'
+      },
+      {
+        cmd: ['`/antinuke open [channel]`', '`/antinuke clear`'],
+        desc: '`open` opens a channel that anti-nuke locked because of spam. `clear` means **everything is handled**: invites resume, the lockdown ends, locked channels open and the alarms reset.'
+      },
+      {
         cmd: '`/247 join [channel]`',
         desc: 'Makes the bot join a voice channel and **stay there 24/7**, for example to grind hours. It works in normal voice channels **and custom voice channels** (a custom channel will not delete itself while I am in it). It rejoins by itself if it is kicked, moved or the bot restarts. Leave the channel empty to use the one you are in.',
         note: 'Also: `/247 leave` turns it off and `/247 status` shows where it is staying. Needs the `@discordjs/voice` and `tweetnacl` packages.'
@@ -3203,6 +3215,26 @@ const slashCommands = [
     .setName('marriage')
     .setDescription('See who someone is married to')
     .addUserOption((o) => o.setName('user').setDescription('Member to check (default: you)')),
+  new SlashCommandBuilder()
+    .setName('antinuke')
+    .setDescription('Protect the server from raids and nukes (admin only)')
+    .setDefaultMemberPermissions(PermissionsBitField.Flags.Administrator)
+    .addSubcommand((sub) => sub.setName('on').setDescription('Turn anti-nuke on'))
+    .addSubcommand((sub) => sub.setName('off').setDescription('Turn anti-nuke off'))
+    .addSubcommand((sub) => sub.setName('status').setDescription('Shows what anti-nuke is doing right now'))
+    .addSubcommand((sub) =>
+      sub
+        .setName('open')
+        .setDescription('Open a channel that anti-nuke locked because of spam')
+        .addChannelOption((o) => o.setName('channel').setDescription('The locked channel (default: this one)').addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.GuildForum))
+    )
+    .addSubcommand((sub) => sub.setName('clear').setDescription('Everything is handled: open the server again (invites, lockdown, locked channels)'))
+    .addSubcommand((sub) =>
+      sub.setName('trust').setDescription('Let a member or bot do big changes without anti-nuke acting').addUserOption((o) => o.setName('user').setDescription('Member or bot').setRequired(true))
+    )
+    .addSubcommand((sub) =>
+      sub.setName('untrust').setDescription('Remove someone from the trusted list').addUserOption((o) => o.setName('user').setDescription('Member or bot').setRequired(true))
+    ),
   new SlashCommandBuilder().setName('snipe').setDescription('Shows the messages deleted in this channel in the last minute'),
   new SlashCommandBuilder()
     .setName('dmconfess')
@@ -3724,6 +3756,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
           role
         );
       }
+
+      case 'antinuke':
+        return handleAntiNukeCommand(interaction);
 
       case 'snipe': {
         const payload = buildSnipePayload(interaction.channelId);
@@ -6135,6 +6170,660 @@ async function buildRandomShipPayload(guild, userId) {
   return { content: '🎲 **Random ship!**', ...(await buildShipPayload(guild, ids[0], ids[1], 'p')) };
 }
 
+// ---------- Anti-nuke (/antinuke) ----------
+// Protects the server against raids and nukes:
+//  - a flood of brand new accounts joining -> invites are paused, the server is locked down and raiders are kicked
+//  - a flood of identical messages / leaked tokens from many accounts -> the channel is locked and the spam deleted
+//  - mass deleting channels / roles, mass bans, mass channel creation by an account or a bot ->
+//    the account is stripped of its roles (bots are quarantined), deleted channels are restored with their
+//    permissions and recent messages, and the channels the nuker created are deleted
+// The bot needs: Manage Server, Manage Channels, Manage Roles, Kick Members, View Audit Log, Manage Messages and
+// Manage Webhooks, and its role must be ABOVE the roles it has to strip.
+// Joins are only seen when the "Server Members Intent" is on (see the intents at the top).
+const ANTINUKE_FILE = path.join(__dirname, 'antinuke.json');
+
+function loadAntiNuke() {
+  try {
+    return JSON.parse(fs.readFileSync(ANTINUKE_FILE, 'utf8'));
+  } catch {
+    return {}; // file missing or invalid -> anti-nuke off everywhere
+  }
+}
+
+function saveAntiNuke() {
+  fs.writeFileSync(ANTINUKE_FILE, JSON.stringify(antiNuke, null, 2));
+}
+
+// { [guildId]: { enabled, trusted: [userId], lockdown: null | { since, prevVerification, kicked },
+//                lockedChannels: { [channelId]: { prev, at, reason } },
+//                flagged: { [userId]: { since, kind, isBot, removedRoles } },
+//                quarantined: { [botId]: { at, roles: [{ id, name, managed, perms }] } } }
+const antiNuke = loadAntiNuke();
+
+function an(guildId) {
+  const cfg = (antiNuke[guildId] ??= {});
+  cfg.enabled ??= false;
+  cfg.trusted ??= [];
+  cfg.lockdown ??= null;
+  cfg.lockedChannels ??= {};
+  cfg.flagged ??= {};
+  cfg.quarantined ??= {};
+  return cfg;
+}
+
+// Tune the sensitivity here
+const AN = {
+  RAID_WINDOW_MS: 30 * 1000, // look at joins from the last 30 seconds...
+  RAID_JOINS: 8, // ...if this many NEW accounts joined, it is a raid
+  NEW_ACCOUNT_DAYS: 7, // an account younger than this counts as new
+  SPAM_WINDOW_MS: 10 * 1000, // spam is measured over 10 seconds
+  SPAM_SAME_ACCOUNTS: 5, // this many different accounts sending the same message = spam raid
+  TOKEN_MESSAGES: 3, // this many messages that contain a token = spam raid
+  ACTION_WINDOW_MS: 15 * 1000, // mass actions are measured over 15 seconds
+  LIMITS: { ChannelDelete: 3, ChannelCreate: 5, RoleDelete: 3, RoleCreate: 5, MemberBanAdd: 4, MemberKick: 5, WebhookCreate: 4 },
+  UNDO_WINDOW_MS: 3 * 60 * 1000 // channels created/deleted in the last 3 minutes by the nuker are undone
+};
+const AN_VERIFICATION_VERY_HIGH = 4;
+const AN_WATCHED = new Map([
+  [AuditLogEvent.ChannelDelete, 'ChannelDelete'],
+  [AuditLogEvent.ChannelCreate, 'ChannelCreate'],
+  [AuditLogEvent.RoleDelete, 'RoleDelete'],
+  [AuditLogEvent.RoleCreate, 'RoleCreate'],
+  [AuditLogEvent.MemberBanAdd, 'MemberBanAdd'],
+  [AuditLogEvent.MemberKick, 'MemberKick'],
+  [AuditLogEvent.WebhookCreate, 'WebhookCreate']
+]);
+const AN_KIND_TEXT = {
+  ChannelDelete: 'deleting channels',
+  ChannelCreate: 'creating lots of channels',
+  RoleDelete: 'deleting roles',
+  RoleCreate: 'creating lots of roles',
+  MemberBanAdd: 'mass banning',
+  MemberKick: 'mass kicking',
+  WebhookCreate: 'creating lots of webhooks'
+};
+const AN_TOKEN_RE = /[A-Za-z0-9_-]{23,28}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{27,40}|mfa\.[A-Za-z0-9_-]{80,}/;
+
+// In-memory trackers (reset when the bot restarts)
+const anJoins = new Map(); // guildId -> [{ id, at, young }]
+const anSpam = new Map(); // channelId -> [{ userId, key, at, msg, isToken }]
+const anActions = new Map(); // `${guildId}:${executorId}:${kind}` -> [timestamps]
+const anNukeLog = new Map(); // `${guildId}:${executorId}` -> { deleted: [{ id, at }], created: [{ id, at }] }
+const anSnapshots = new Map(); // deleted channelId -> { snap, messages, at }
+const anMsgCache = new Map(); // channelId -> last messages (only while anti-nuke is on, deleted messages are removed again)
+const anDmThrottle = new Map(); // guildId -> last time the owner got a DM
+
+function isTrusted(guild, userId) {
+  return userId === client.user?.id || userId === guild.ownerId || GLOBAL_ADMIN_IDS.includes(userId) || an(guild.id).trusted.includes(userId);
+}
+
+// Tells the mod log and DMs the server owner
+async function anAlert(guild, title, details, color = 0xe74c3c) {
+  logMod(guild, 'Anti-nuke', title, details, color);
+  const now = Date.now();
+  if (now - (anDmThrottle.get(guild.id) ?? 0) < 15000) return;
+  anDmThrottle.set(guild.id, now);
+  try {
+    const owner = await guild.fetchOwner();
+    await owner.send({
+      embeds: [new EmbedBuilder().setTitle(`🚨 ${title}`).setColor(color).setDescription(`${details}\n\nServer: **${guild.name}**`.slice(0, 4000)).setTimestamp()]
+    });
+  } catch {
+    // owner DMs closed
+  }
+}
+
+async function setInvitesPaused(guild, paused) {
+  if (typeof guild.disableInvites === 'function') return guild.disableInvites(paused);
+  const features = new Set(guild.features);
+  if (paused) features.add('INVITES_DISABLED');
+  else features.delete('INVITES_DISABLED');
+  return guild.edit({ features: [...features] });
+}
+
+// ----- raid: lots of new accounts joining -----
+async function startLockdown(guild, raiderIds) {
+  const cfg = an(guild.id);
+  if (cfg.lockdown) return;
+  cfg.lockdown = { since: Date.now(), prevVerification: guild.verificationLevel, kicked: 0 };
+  saveAntiNuke();
+
+  const steps = [];
+  try {
+    await setInvitesPaused(guild, true);
+    steps.push('⏸️ Invites are **paused**');
+  } catch {
+    steps.push('⚠️ I could not pause the invites (I need **Manage Server**)');
+  }
+  try {
+    if (guild.verificationLevel < AN_VERIFICATION_VERY_HIGH) await guild.setVerificationLevel(AN_VERIFICATION_VERY_HIGH, 'Anti-nuke lockdown');
+    steps.push('🔐 Verification level raised to the highest');
+  } catch {
+    steps.push('⚠️ I could not raise the verification level');
+  }
+
+  let kicked = 0;
+  for (const id of raiderIds) {
+    const member = guild.members.cache.get(id) ?? (await guild.members.fetch(id).catch(() => null));
+    if (!member || isTrusted(guild, id) || !member.kickable) continue;
+    if (await member.kick('Anti-nuke: raid detected').then(() => true).catch(() => false)) kicked++;
+  }
+  cfg.lockdown.kicked += kicked;
+  saveAntiNuke();
+  steps.push(`👢 Kicked **${kicked}** raider${kicked === 1 ? '' : 's'}; everyone who joins during the lockdown is kicked too`);
+  await anAlert(guild, 'Raid detected: server locked down', `${raiderIds.length} new accounts joined within ${AN.RAID_WINDOW_MS / 1000} seconds.\n\n${steps.join('\n')}\n\nWhen it is safe, an admin uses \`/antinuke clear\` to open the server again.`);
+}
+
+client.on(Events.GuildMemberAdd, async (member) => {
+  try {
+    const guild = member.guild;
+    const cfg = antiNuke[guild.id];
+    if (!cfg?.enabled) return;
+
+    // During a lockdown nobody new is allowed in (bots added by an admin included)
+    if (cfg.lockdown) {
+      if (isTrusted(guild, member.id)) return;
+      if (await member.kick('Anti-nuke: the server is on lockdown').then(() => true).catch(() => false)) cfg.lockdown.kicked = (cfg.lockdown.kicked ?? 0) + 1;
+      return;
+    }
+    if (member.user.bot) return;
+
+    const now = Date.now();
+    const young = now - member.user.createdTimestamp < AN.NEW_ACCOUNT_DAYS * 24 * 60 * 60 * 1000;
+    const list = (anJoins.get(guild.id) ?? []).filter((j) => now - j.at < AN.RAID_WINDOW_MS);
+    list.push({ id: member.id, at: now, young });
+    anJoins.set(guild.id, list);
+
+    const youngJoins = list.filter((j) => j.young);
+    if (youngJoins.length >= AN.RAID_JOINS) {
+      anJoins.delete(guild.id);
+      await startLockdown(guild, youngJoins.map((j) => j.id));
+    }
+  } catch (err) {
+    console.error('❌ Anti-nuke join check failed:', err);
+  }
+});
+
+// ----- spam raid: many accounts sending the same thing / tokens -----
+const AN_LOCK_PERMS = ['SendMessages', 'SendMessagesInThreads', 'CreatePublicThreads', 'CreatePrivateThreads', 'AddReactions'];
+
+async function lockChannel(channel, reason) {
+  const cfg = an(channel.guild.id);
+  if (cfg.lockedChannels[channel.id]) return false;
+  const everyone = channel.guild.roles.everyone;
+  const overwrite = channel.permissionOverwrites.cache.get(everyone.id);
+  const prev = {};
+  for (const perm of AN_LOCK_PERMS) {
+    const bit = PermissionsBitField.Flags[perm];
+    prev[perm] = overwrite?.allow.has(bit) ? true : overwrite?.deny.has(bit) ? false : null; // remember what it was
+  }
+  // say it BEFORE locking, afterwards the bot may not be able to talk here
+  await channel.send('🔒 **This channel was locked by anti-nuke** because of a spam raid. The spam was deleted. Admins can open it again with `/antinuke open`.').catch(() => {});
+  await channel.permissionOverwrites.edit(everyone, Object.fromEntries(AN_LOCK_PERMS.map((p) => [p, false])), { reason: `Anti-nuke: ${reason}` });
+  cfg.lockedChannels[channel.id] = { prev, at: Date.now(), reason };
+  saveAntiNuke();
+  return true;
+}
+
+async function openChannel(channel) {
+  const cfg = an(channel.guild.id);
+  const entry = cfg.lockedChannels[channel.id];
+  if (!entry) return false;
+  await channel.permissionOverwrites.edit(channel.guild.roles.everyone, entry.prev, { reason: 'Anti-nuke: channel opened again' });
+  delete cfg.lockedChannels[channel.id];
+  saveAntiNuke();
+  channel.send('🔓 This channel is open again.').catch(() => {});
+  return true;
+}
+
+const anNormalize = (text) => text.toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 200);
+
+// Returns true when the message was removed as spam
+async function handleAntiNukeMessage(message) {
+  const guild = message.guild;
+  const cfg = antiNuke[guild.id];
+  if (!cfg?.enabled) return false;
+
+  // Keep the last messages of every channel (in memory only) so a deleted channel can be restored with them
+  if ((message.content || message.attachments.size) && !message.system) {
+    const cached = anMsgCache.get(message.channelId) ?? [];
+    cached.push({
+      id: message.id,
+      authorName: message.member?.displayName ?? message.author.username,
+      avatar: message.author.displayAvatarURL({ size: 128 }),
+      content: (message.content ?? '').slice(0, 1500),
+      files: [...message.attachments.values()].map((a) => a.url)
+    });
+    if (cached.length > 30) cached.shift();
+    anMsgCache.set(message.channelId, cached);
+  }
+
+  if (isTrusted(guild, message.author.id) || message.member?.permissions.has([PermissionsBitField.Flags.ManageMessages])) return false;
+  if (message.member?.permissions.has(PermissionsBitField.Flags.Administrator)) return false;
+
+  const now = Date.now();
+  const content = message.content ?? '';
+  const isToken = AN_TOKEN_RE.test(content);
+  const key = anNormalize(content);
+  const list = (anSpam.get(message.channelId) ?? []).filter((e) => now - e.at < AN.SPAM_WINDOW_MS);
+  list.push({ userId: message.author.id, key, at: now, msg: message, isToken });
+  anSpam.set(message.channelId, list);
+
+  const sameKey = key.length >= 3 ? list.filter((e) => e.key === key) : [];
+  const floodTrigger = new Set(sameKey.map((e) => e.userId)).size >= AN.SPAM_SAME_ACCOUNTS;
+  const tokenTrigger = list.filter((e) => e.isToken).length >= AN.TOKEN_MESSAGES;
+
+  if (!floodTrigger && !tokenTrigger) {
+    if (isToken) {
+      message.delete().catch(() => {}); // a leaked token should never stay visible
+      return true;
+    }
+    return false;
+  }
+
+  // Spam raid: lock the channel and wipe the spam
+  const spam = list.filter((e) => (floodTrigger && e.key === key) || e.isToken);
+  anSpam.set(message.channelId, list.filter((e) => !spam.includes(e)));
+  const channel = message.channel;
+  const locked = await lockChannel(channel, floodTrigger ? 'many accounts sending the same message' : 'tokens being sent').catch((err) => {
+    console.error('❌ Anti-nuke could not lock the channel:', err.message);
+    return false;
+  });
+  await channel.bulkDelete(spam.map((e) => e.msg.id), true).catch(() => {});
+  if (locked) {
+    const accounts = new Set(spam.map((e) => e.userId)).size;
+    await anAlert(
+      guild,
+      'Spam raid: channel locked',
+      `<#${channel.id}> was locked and **${spam.length}** spam message${spam.length === 1 ? '' : 's'} from **${accounts}** account${accounts === 1 ? '' : 's'} were deleted (${floodTrigger ? 'the same message from many accounts' : 'tokens'}).\nUse \`/antinuke open channel:#${channel.name}\` to open it again.`,
+      0xe67e22
+    );
+  }
+  return true;
+}
+
+// Deleted messages must not come back in a restored channel
+client.on(Events.MessageDelete, (message) => {
+  const list = anMsgCache.get(message.channelId);
+  if (list) anMsgCache.set(message.channelId, list.filter((m) => m.id !== message.id));
+});
+client.on(Events.MessageBulkDelete, (messages, channel) => {
+  const list = anMsgCache.get(channel.id);
+  if (list) anMsgCache.set(channel.id, list.filter((m) => !messages.has(m.id)));
+});
+client.on(Events.MessageUpdate, (_old, message) => {
+  const entry = anMsgCache.get(message.channelId)?.find((m) => m.id === message.id);
+  if (entry && message.content != null) entry.content = message.content.slice(0, 1500);
+});
+
+// ----- nuke: mass actions by one account or bot -----
+function anSnapshotChannel(channel) {
+  return {
+    id: channel.id,
+    name: channel.name,
+    type: channel.type,
+    topic: channel.topic ?? null,
+    nsfw: channel.nsfw ?? false,
+    parentId: channel.parentId ?? null,
+    position: channel.rawPosition ?? 0,
+    rateLimitPerUser: channel.rateLimitPerUser ?? 0,
+    bitrate: channel.bitrate ?? null,
+    userLimit: channel.userLimit ?? null,
+    rtcRegion: channel.rtcRegion ?? null,
+    defaultAutoArchiveDuration: channel.defaultAutoArchiveDuration ?? null,
+    overwrites: [...(channel.permissionOverwrites?.cache.values() ?? [])].map((o) => ({ id: o.id, type: o.type, allow: o.allow.bitfield.toString(), deny: o.deny.bitfield.toString() }))
+  };
+}
+
+// Remember every deleted channel for a few minutes so it can be rebuilt
+client.on(Events.ChannelDelete, (channel) => {
+  if (!channel.guild || !antiNuke[channel.guild.id]?.enabled) return;
+  anSnapshots.set(channel.id, { guildId: channel.guild.id, snap: anSnapshotChannel(channel), messages: [...(anMsgCache.get(channel.id) ?? [])], at: Date.now() });
+  anMsgCache.delete(channel.id);
+});
+
+async function anRestoreMessages(channel, messages) {
+  if (!messages.length || !channel.isTextBased?.() || !channel.createWebhook) return;
+  const clean = (name) => (String(name).replace(/clyde|discord/gi, '*').slice(0, 80) || 'user');
+  const hook = await channel.createWebhook({ name: 'Anti-nuke restore', reason: 'Anti-nuke: restoring messages' }).catch(() => null);
+  if (!hook) {
+    const text = messages.map((m) => `**${m.authorName}:** ${m.content || '*(attachment)*'}`).join('\n').slice(-3800);
+    await channel.send({ embeds: [new EmbedBuilder().setTitle('♻️ Channel restored by anti-nuke').setDescription(text).setColor(0x2ecc71)], allowedMentions: { parse: [] } }).catch(() => {});
+    return;
+  }
+  try {
+    await hook.send({ content: '♻️ **This channel was restored by anti-nuke.** Here are the last messages from before it was deleted:', allowedMentions: { parse: [] } });
+    for (const m of messages) {
+      const body = [m.content, ...m.files].filter(Boolean).join('\n').slice(0, 2000) || '*(empty)*';
+      await hook.send({ username: clean(m.authorName), avatarURL: m.avatar, content: body, allowedMentions: { parse: [] } }).catch(() => {});
+    }
+  } finally {
+    await hook.delete().catch(() => {});
+  }
+}
+
+async function anRestoreChannel(guild, entry, idMap) {
+  const snap = entry.snap;
+  const parentId = snap.parentId ? idMap.get(snap.parentId) ?? (guild.channels.cache.has(snap.parentId) ? snap.parentId : null) : null;
+  const overwrites = snap.overwrites
+    .filter((o) => (o.type === 0 ? guild.roles.cache.has(o.id) : guild.members.cache.has(o.id)))
+    .map((o) => ({ id: o.id, type: o.type, allow: BigInt(o.allow), deny: BigInt(o.deny) }));
+
+  const textLike = [ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.GuildForum].includes(snap.type);
+  const voiceLike = [ChannelType.GuildVoice, ChannelType.GuildStageVoice].includes(snap.type);
+  const options = { name: snap.name, type: snap.type, parent: parentId ?? undefined, position: snap.position, permissionOverwrites: overwrites, reason: 'Anti-nuke: restoring a deleted channel' };
+  if (textLike) Object.assign(options, { topic: snap.topic ?? undefined, nsfw: snap.nsfw, rateLimitPerUser: snap.rateLimitPerUser });
+  if (voiceLike) Object.assign(options, { userLimit: snap.userLimit ?? undefined, rtcRegion: snap.rtcRegion ?? undefined, bitrate: snap.bitrate ?? undefined });
+
+  let created;
+  try {
+    created = await guild.channels.create(options);
+  } catch {
+    // some setting is not allowed any more (for example the bitrate): try again with the basics
+    created = await guild.channels.create({ name: snap.name, type: snap.type, parent: parentId ?? undefined, permissionOverwrites: overwrites, reason: options.reason }).catch(() => null);
+  }
+  if (!created) return null;
+  idMap.set(snap.id, created.id);
+  anSnapshots.delete(snap.id);
+  if (textLike) await anRestoreMessages(created, entry.messages);
+  return created;
+}
+
+// Rebuilds deleted channels (categories first, so their channels go back inside them)
+async function anRestoreChannels(guild, channelIds) {
+  const entries = channelIds.map((id) => anSnapshots.get(id)).filter(Boolean);
+  entries.sort((a, b) => (b.snap.type === ChannelType.GuildCategory) - (a.snap.type === ChannelType.GuildCategory) || a.snap.position - b.snap.position);
+  const idMap = new Map();
+  let restored = 0;
+  for (const entry of entries) {
+    if (await anRestoreChannel(guild, entry, idMap).catch(() => null)) restored++;
+  }
+  return restored;
+}
+
+async function anStripMember(guild, member) {
+  const keep = member.roles.cache.filter((r) => r.id !== guild.id && (r.managed || !r.editable)); // roles that cannot be removed stay
+  const removed = member.roles.cache.filter((r) => r.id !== guild.id && !keep.has(r.id));
+  await member.roles.set([...keep.keys()], 'Anti-nuke: compromised account');
+  return { removed: [...removed.values()], stuck: [...keep.values()].filter((r) => !r.managed) };
+}
+
+// Bots keep their place but lose every permission: their own (managed) role is emptied, other roles are taken away
+async function anQuarantineBot(guild, member, cfg) {
+  const record = { at: Date.now(), roles: [] };
+  for (const role of member.roles.cache.values()) {
+    if (role.id === guild.id) continue;
+    record.roles.push({ id: role.id, name: role.name, managed: role.managed, perms: role.permissions.bitfield.toString() });
+    try {
+      if (role.managed && role.editable) await role.setPermissions(0n, 'Anti-nuke: quarantined bot');
+      else if (!role.managed && role.editable) await member.roles.remove(role, 'Anti-nuke: quarantined bot');
+    } catch {
+      // cannot change this role
+    }
+  }
+  cfg.quarantined[member.id] = record;
+  return record;
+}
+
+async function handleNuker(guild, executorId, kind) {
+  const cfg = an(guild.id);
+  if (cfg.flagged[executorId]) return;
+
+  const user = await client.users.fetch(executorId).catch(() => null);
+  const isBot = Boolean(user?.bot);
+  cfg.flagged[executorId] = { since: Date.now(), kind, isBot, removedRoles: [] };
+  saveAntiNuke();
+
+  const steps = [];
+  const member = guild.members.cache.get(executorId) ?? (await guild.members.fetch(executorId).catch(() => null));
+  if (!member) {
+    steps.push('⚠️ That account is no longer in the server');
+  } else if (isBot) {
+    const record = await anQuarantineBot(guild, member, cfg);
+    steps.push(`🔒 Bot **quarantined**: ${record.roles.length} role${record.roles.length === 1 ? '' : 's'} emptied or removed`);
+  } else {
+    try {
+      const { removed, stuck } = await anStripMember(guild, member);
+      cfg.flagged[executorId].removedRoles = removed.map((r) => r.id);
+      steps.push(`🧹 Stripped **${removed.length}** role${removed.length === 1 ? '' : 's'}: ${removed.map((r) => r.name).join(', ') || '—'}`);
+      if (stuck.length) steps.push(`⚠️ I could not remove (my role is too low): ${stuck.map((r) => r.name).join(', ')}`);
+    } catch (err) {
+      steps.push(`⚠️ I could not strip their roles (${err.message}). Move my role **above** theirs.`);
+    }
+  }
+
+  // Undo the damage of the last minutes
+  const now = Date.now();
+  const log = anNukeLog.get(`${guild.id}:${executorId}`) ?? { deleted: [], created: [] };
+  const deleted = [...new Set(log.deleted.filter((d) => now - d.at < AN.UNDO_WINDOW_MS).map((d) => d.id))];
+  if (deleted.length) {
+    const restored = await anRestoreChannels(guild, deleted);
+    steps.push(`♻️ Restored **${restored}/${deleted.length}** deleted channel${deleted.length === 1 ? '' : 's'} with their permissions and recent messages`);
+  }
+  const created = [...new Set(log.created.filter((c) => now - c.at < AN.UNDO_WINDOW_MS).map((c) => c.id))];
+  let removedNew = 0;
+  for (const id of created) {
+    const channel = guild.channels.cache.get(id);
+    if (channel && (await channel.delete('Anti-nuke: channel made by a nuker').then(() => true).catch(() => false))) removedNew++;
+  }
+  if (created.length) steps.push(`🗑️ Deleted **${removedNew}** channel${removedNew === 1 ? '' : 's'} that the nuker created`);
+  saveAntiNuke();
+
+  await anAlert(
+    guild,
+    isBot ? 'Nuke bot quarantined' : 'Compromised account stopped',
+    `${isBot ? 'Bot' : 'Account'} <@${executorId}> (${user?.tag ?? executorId}) was seen **${AN_KIND_TEXT[kind]}**.\n\n${steps.join('\n')}\n\nAfter you have checked everything, \`/antinuke clear\` resets the alarm.`
+  );
+}
+
+// Real-time audit log: who did what
+client.on(Events.GuildAuditLogEntryCreate ?? 'guildAuditLogEntryCreate', async (entry, guild) => {
+  try {
+    const cfg = antiNuke[guild.id];
+    if (!cfg?.enabled) return;
+    const executorId = entry.executorId;
+    if (!executorId || isTrusted(guild, executorId)) return;
+
+    // A bot was added: tell the admins if it came with admin rights
+    if (entry.action === AuditLogEvent.BotAdd) {
+      const bot = await guild.members.fetch(entry.targetId).catch(() => null);
+      if (bot?.permissions.has(PermissionsBitField.Flags.Administrator)) {
+        await anAlert(guild, 'New bot with Administrator', `<@${executorId}> added the bot <@${entry.targetId}> with **Administrator**. If you do not know it, remove it.`, 0xf1c40f);
+      }
+      return;
+    }
+
+    const kind = AN_WATCHED.get(entry.action);
+    if (!kind) return;
+    const now = Date.now();
+
+    const logKey = `${guild.id}:${executorId}`;
+    const log = anNukeLog.get(logKey) ?? { deleted: [], created: [] };
+    if (kind === 'ChannelDelete') log.deleted.push({ id: entry.targetId, at: now });
+    if (kind === 'ChannelCreate') log.created.push({ id: entry.targetId, at: now });
+    anNukeLog.set(logKey, log);
+
+    // Already stopped, but still going: undo each new thing straight away
+    if (cfg.flagged[executorId]) {
+      if (kind === 'ChannelCreate') guild.channels.cache.get(entry.targetId)?.delete('Anti-nuke: channel made by a nuker').catch(() => {});
+      if (kind === 'ChannelDelete') {
+        if (!anSnapshots.has(entry.targetId)) await new Promise((r) => setTimeout(r, 1000)); // the delete event can arrive a moment later
+        await anRestoreChannels(guild, [entry.targetId]);
+      }
+      return;
+    }
+
+    const key = `${guild.id}:${executorId}:${kind}`;
+    const times = (anActions.get(key) ?? []).filter((t) => now - t < AN.ACTION_WINDOW_MS);
+    times.push(now);
+    anActions.set(key, times);
+    if (times.length >= AN.LIMITS[kind]) {
+      anActions.delete(key);
+      if (kind === 'ChannelDelete' && !anSnapshots.has(entry.targetId)) await new Promise((r) => setTimeout(r, 1000));
+      await handleNuker(guild, executorId, kind);
+    }
+  } catch (err) {
+    console.error('❌ Anti-nuke audit check failed:', err);
+  }
+});
+
+// Forget old snapshots and counters
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, entry] of anSnapshots) if (now - entry.at > 10 * 60 * 1000) anSnapshots.delete(id);
+  for (const [key, list] of anNukeLog) {
+    list.deleted = list.deleted.filter((d) => now - d.at < AN.UNDO_WINDOW_MS);
+    list.created = list.created.filter((c) => now - c.at < AN.UNDO_WINDOW_MS);
+    if (!list.deleted.length && !list.created.length) anNukeLog.delete(key);
+  }
+  for (const [id, list] of anSpam) {
+    const fresh = list.filter((e) => now - e.at < AN.SPAM_WINDOW_MS);
+    if (fresh.length) anSpam.set(id, fresh);
+    else anSpam.delete(id);
+  }
+}, 60 * 1000);
+
+// ----- /antinuke -----
+const AN_NEEDED_PERMS = [
+  ['ManageGuild', 'Manage Server'],
+  ['ManageChannels', 'Manage Channels'],
+  ['ManageRoles', 'Manage Roles'],
+  ['KickMembers', 'Kick Members'],
+  ['ViewAuditLog', 'View Audit Log'],
+  ['ManageMessages', 'Manage Messages'],
+  ['ManageWebhooks', 'Manage Webhooks']
+];
+
+// Everything handled: invites on, lockdown over, channels open again, alarms reset
+async function clearAntiNuke(guild) {
+  const cfg = an(guild.id);
+  const lines = [];
+
+  if (cfg.lockdown || guild.features.includes('INVITES_DISABLED')) {
+    try {
+      await setInvitesPaused(guild, false);
+      lines.push('▶️ Invites are **open** again');
+    } catch {
+      lines.push('⚠️ I could not resume the invites (I need **Manage Server**)');
+    }
+  }
+  if (cfg.lockdown?.prevVerification != null && guild.verificationLevel !== cfg.lockdown.prevVerification) {
+    await guild.setVerificationLevel(cfg.lockdown.prevVerification, 'Anti-nuke cleared').then(
+      () => lines.push('🔓 Verification level put back'),
+      () => lines.push('⚠️ I could not put the verification level back')
+    );
+  }
+  if (cfg.lockdown) lines.push(`🧹 Lockdown ended (**${cfg.lockdown.kicked ?? 0}** raiders were kicked)`);
+  cfg.lockdown = null;
+
+  let opened = 0;
+  for (const id of Object.keys(cfg.lockedChannels)) {
+    const channel = guild.channels.cache.get(id) ?? (await guild.channels.fetch(id).catch(() => null));
+    if (!channel) delete cfg.lockedChannels[id];
+    else if (await openChannel(channel).catch(() => false)) opened++;
+  }
+  if (opened) lines.push(`🔓 Opened **${opened}** locked channel${opened === 1 ? '' : 's'}`);
+
+  const flagged = Object.keys(cfg.flagged).length;
+  cfg.flagged = {};
+  anJoins.delete(guild.id);
+  for (const key of [...anNukeLog.keys()]) if (key.startsWith(`${guild.id}:`)) anNukeLog.delete(key);
+  for (const key of [...anActions.keys()]) if (key.startsWith(`${guild.id}:`)) anActions.delete(key);
+  if (flagged) lines.push(`🚩 Cleared **${flagged}** flagged account${flagged === 1 ? '' : 's'} (their roles stay removed until you give them back)`);
+  saveAntiNuke();
+  if (!lines.length) lines.push('Nothing was active, but the alarms are reset.');
+  return lines;
+}
+
+async function handleAntiNukeCommand(interaction) {
+  if (!isAdmin(interaction.member)) return interaction.reply(hidden('❌ Only admins can use anti-nuke.'));
+  const guild = interaction.guild;
+  const cfg = an(guild.id);
+  const sub = interaction.options.getSubcommand();
+
+  if (sub === 'on') {
+    cfg.enabled = true;
+    saveAntiNuke();
+    const me = guild.members.me;
+    const missing = AN_NEEDED_PERMS.filter(([flag]) => !me?.permissions.has(PermissionsBitField.Flags[flag])).map(([, label]) => label);
+    const warnings = [];
+    if (missing.length) warnings.push(`⚠️ I am missing these permissions: **${missing.join(', ')}**`);
+    if (process.env.DISABLE_MEMBERS_INTENT === 'true') warnings.push('⚠️ The Server Members Intent is turned off, so I cannot see joins (raid protection will not work).');
+    logMod(guild, interaction.user, 'Anti-nuke enabled', 'Raid, spam and nuke protection is on.');
+    return interaction.reply({
+      embeds: [
+        simpleEmbed(
+          '🛡️ Anti-nuke is ON',
+          0x2ecc71,
+          [
+            `• **Raids:** ${AN.RAID_JOINS}+ new accounts (younger than ${AN.NEW_ACCOUNT_DAYS} days) in ${AN.RAID_WINDOW_MS / 1000}s → invites paused, server locked down, raiders kicked`,
+            `• **Spam raids:** ${AN.SPAM_SAME_ACCOUNTS}+ accounts sending the same message, or tokens → channel locked, spam deleted`,
+            '• **Nukes:** mass deleting channels or roles, mass bans or kicks, mass creating channels → account stripped (bots quarantined), deleted channels restored, nuker channels deleted',
+            '',
+            'Use `/antinuke trust` for admins and bots that are allowed to do big changes. The server owner is always trusted.',
+            ...warnings
+          ].join('\n')
+        )
+      ]
+    });
+  }
+
+  if (sub === 'off') {
+    cfg.enabled = false;
+    anSpam.clear();
+    anMsgCache.clear();
+    saveAntiNuke();
+    logMod(guild, interaction.user, 'Anti-nuke disabled', 'Protection is off.', 0x95a5a6);
+    return interaction.reply(`🛑 Anti-nuke is **off**.${cfg.lockdown ? ' (A lockdown is still active, use `/antinuke clear` to end it.)' : ''}`);
+  }
+
+  if (sub === 'open') {
+    const channel = interaction.options.getChannel('channel') ?? interaction.channel;
+    if (!cfg.lockedChannels[channel.id]) return interaction.reply(hidden('❌ Anti-nuke did not lock that channel.'));
+    await interaction.deferReply();
+    const ok = await openChannel(channel).catch(() => false);
+    return interaction.editReply(ok ? `🔓 <#${channel.id}> is open again.` : '❌ I could not open it. I need **Manage Channels**.');
+  }
+
+  if (sub === 'clear') {
+    await interaction.deferReply();
+    const lines = await clearAntiNuke(guild);
+    logMod(guild, interaction.user, 'Anti-nuke cleared', lines.join('\n'), 0x2ecc71);
+    return interaction.editReply({ embeds: [simpleEmbed('✅ All clear', 0x2ecc71, `${lines.join('\n')}\n\nThe server is open again.`)] });
+  }
+
+  if (sub === 'trust' || sub === 'untrust') {
+    const user = interaction.options.getUser('user', true);
+    const has = cfg.trusted.includes(user.id);
+    if (sub === 'trust' && !has) cfg.trusted.push(user.id);
+    if (sub === 'untrust') cfg.trusted = cfg.trusted.filter((id) => id !== user.id);
+    saveAntiNuke();
+    return interaction.reply({ content: sub === 'trust' ? `✅ <@${user.id}> is trusted: anti-nuke will not act on them.` : `✅ <@${user.id}> is no longer trusted.`, allowedMentions: { parse: [] } });
+  }
+
+  // status
+  const lockedList = Object.keys(cfg.lockedChannels).map((id) => `<#${id}>`).join(', ') || '—';
+  const flaggedList = Object.keys(cfg.flagged).map((id) => `<@${id}>`).join(', ') || '—';
+  const botList = Object.keys(cfg.quarantined).map((id) => `<@${id}>`).join(', ') || '—';
+  const trustedList = cfg.trusted.map((id) => `<@${id}>`).join(', ') || '—';
+  return interaction.reply({
+    embeds: [
+      new EmbedBuilder()
+        .setTitle('🛡️ Anti-nuke status')
+        .setColor(cfg.lockdown ? 0xe74c3c : cfg.enabled ? 0x2ecc71 : 0x95a5a6)
+        .addFields(
+          { name: 'Protection', value: cfg.enabled ? '✅ On' : '🛑 Off', inline: true },
+          { name: 'Lockdown', value: cfg.lockdown ? `🚨 Active since <t:${Math.floor(cfg.lockdown.since / 1000)}:R> (${cfg.lockdown.kicked ?? 0} kicked)` : 'No', inline: true },
+          { name: 'Locked channels', value: lockedList.slice(0, 1024) },
+          { name: 'Flagged accounts', value: flaggedList.slice(0, 1024) },
+          { name: 'Quarantined bots', value: botList.slice(0, 1024) },
+          { name: 'Trusted (server owner always is)', value: trustedList.slice(0, 1024) }
+        )
+    ],
+    allowedMentions: { parse: [] }
+  });
+}
+
 // ---------- Snipe (/snipe) ----------
 // Remembers messages that were deleted in the last minute so /snipe can show them again.
 // Kept in memory only (never saved to disk) and forgotten after a minute.
@@ -6582,6 +7271,8 @@ client.on(Events.MessageCreate, async (message) => {
 
   // Honeypot: kick anyone who chats in the honeypot channel (admins are ignored)
   if (await handleHoneypot(message)) return;
+
+  if (await handleAntiNukeMessage(message)) return; // anti-nuke: spam raids and leaked tokens
 
   await handleAfk(message); // AFK welcome-back and "this person is AFK" notices
 
